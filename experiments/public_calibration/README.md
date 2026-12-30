@@ -236,6 +236,12 @@ and workload length, TP and concurrency also vary. A causal test would repeat
 the same configuration on the same image with only the kernel choice changed.
 This experiment leaves the default replay unchanged.
 
+## Single-GPU validation
+
+[FastGPU's 41 closed-loop loads](fastgpu.md) test the public A100 and H100
+profiles and an experimental RTX 4090 calibration. The simulator completes
+six loads the static predictor declines. The data stay out of every fit.
+
 ## Pending A100 bursts
 
 The GPUStack client completed 1,000 ShareGPT requests per run and reported a

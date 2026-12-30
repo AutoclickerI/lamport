@@ -7,6 +7,7 @@ Notable changes per release. Release notes with examples are on the [releases pa
 - **Recheck plans on H100, H200, B200 and MI355X with the shipped vLLM calibrations** (#429). The planner and simulator now include activation traffic during prefill. In the [64-request Llama 3.1 8B example](experiments/public_calibration/README.md#the-same-cost-in-a-plan) on 8× H100, estimated split capacity falls from 287.7 to 203.8 req/s. A fitted prefill efficiency still takes precedence.
 
 ### Added
+- **Prefix-cache curves for other engine caches** (#469, [decision 0024](docs/decisions/0024-prefix-cache-engine-settings.md)): `prefix.curve_from_trace` and `experiments/fit_workloads.py` take an eviction policy (`lru`, `lfu`, `slru`, `arc`), an LMCache-style batch-eviction watermark and a block size that is a multiple of the trace's hashes; `simulate.BlockCache` replays the same policies. `workload-v1` curves record `eviction`, `watermark` and `adjusted`. The shipped workloads are unchanged (LRU, 512-token blocks).
 - [GTX 1080 Ti resident FP32 profile](experiments/gtx1080ti_fp32/) with separate decode, prefill and attention measurements, CPU replay and cross-model checks.
 
 ### Changed

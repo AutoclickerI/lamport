@@ -305,10 +305,6 @@ static PLAN_CACHE: std::sync::LazyLock<std::sync::Mutex<PlanCache>> =
         })
     });
 
-fn plan_cache_enabled() -> bool {
-    std::env::var_os("LAMPORT_PLAN_CACHE").is_none_or(|v| v != "0")
-}
-
 // Outer `None`: not cached. Inner `None`: the search found no plan.
 #[allow(clippy::option_option)]
 fn plan_cache_get(key: &str) -> Option<Option<String>> {
@@ -352,6 +348,8 @@ fn clear_plan_cache() -> usize {
     cache.map.clear();
     cache.order.clear();
     cache.bytes = 0;
+    drop(cache);
+    lamport_core::cost::placement::clear_stage_cache();
     n
 }
 
@@ -732,7 +730,7 @@ impl PyCostModel {
         exact_pp: bool,
         knobs: Vec<String>,
     ) -> PyResult<Option<String>> {
-        let key = plan_cache_enabled().then(|| {
+        let key = lamport_core::cost::placement::plan_cache_enabled().then(|| {
             format!(
                 "{}\u{0}{:?}\u{0}{:?}",
                 self.fingerprint,

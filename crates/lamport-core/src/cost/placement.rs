@@ -10,7 +10,8 @@
 //!
 //! Stages share no capacity rows or decision variables, so both the continuous LP relaxation
 //! (`placement_relaxation`) and exact placement (`place`) decompose into independent per-stage
-//! problems with identical stages cached within a single search/placement call. In `Mode::Hal`,
+//! problems. Across calls, reuse only solutions of exactly matching stage problems.
+//! In `Mode::Hal`,
 //! identical layers assigned the same binary path-usage mask `u ∈ {0, 1}^np` share a convex
 //! feasible set, so averaging continuous tier fractions per `(layer_type, mask)` reduces `N·np`
 //! binaries to `≤ 2^np` integer subset counts with identical optimal value. When the latency and
@@ -18,8 +19,13 @@
 //! Otherwise use the full lexicographic solve (decision 0017). `Mode::Engine` solves the exact per-stage
 //! MILP directly.
 
+mod stages;
+pub use stages::{clear_stage_cache, plan_cache_enabled};
+
+use stages::{Answer, STAGES};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::{Bound, RangeBounds};
+use std::sync::Arc;
 
 use highs::{HighsModelStatus, HighsSolutionStatus, RowProblem, Sense};
 
@@ -341,6 +347,151 @@ pub struct Placed {
     pub mip_gap: f64,
 }
 
+/// Index layers once in the same order as Plan::layer_placement.
+/// Repeated public indices map to the same slot (last write wins).
+#[derive(Debug, Default)]
+pub(super) struct LayerOrder {
+    names: Vec<String>,
+    slots: Vec<usize>,
+}
+
+impl LayerOrder {
+    fn new(cm: &CostModel<'_>) -> Self {
+        let keys: Vec<_> = cm
+            .model
+            .layers
+            .iter()
+            .map(|l| l.index.to_string())
+            .collect();
+        let mut names = keys.clone();
+        names.sort_unstable();
+        names.dedup();
+        let slots = keys
+            .iter()
+            .map(|k| names.binary_search(k).expect("layer key"))
+            .collect();
+        Self { names, slots }
+    }
+}
+
+impl CostModel<'_> {
+    pub(super) fn ordered_layers(&self) -> Arc<LayerOrder> {
+        let build = || Arc::new(LayerOrder::new(self));
+        let (source, order) = self.layer_order.get_or_init(|| (self.model, build()));
+        // The public model reference can be reassigned. Keep a borrow of
+        // the original inventory so its address cannot be recycled.
+        if std::ptr::eq(*source, self.model) {
+            Arc::clone(order)
+        } else {
+            build()
+        }
+    }
+}
+
+impl LayerOrder {
+    pub(super) fn name(&self, i: usize) -> &str {
+        &self.names[self.slots[i]]
+    }
+}
+
+type Classes = BTreeMap<String, Fractions>;
+
+/// Each layer refers to a distinct pattern by index. A single contiguous
+/// index array covers all stages, in the order used for validation.
+#[derive(Default)]
+pub(super) struct SharedLayers {
+    order: Arc<LayerOrder>,
+    ids: Vec<usize>,
+    patterns: Vec<Classes>,
+}
+
+impl SharedLayers {
+    fn new(cm: &CostModel<'_>) -> Self {
+        let order = cm.ordered_layers();
+        Self {
+            ids: vec![0; order.names.len()],
+            order,
+            patterns: Vec::new(),
+        }
+    }
+
+    pub(super) fn get(&self, i: usize) -> &Classes {
+        &self.patterns[self.ids[self.order.slots[i]]]
+    }
+
+    pub(super) fn values(&self) -> impl Iterator<Item = &Classes> {
+        self.ids.iter().map(|&k| &self.patterns[k])
+    }
+
+    fn expand(mut self) -> BTreeMap<String, Classes> {
+        let mut last = vec![0; self.patterns.len()];
+        for (i, &k) in self.ids.iter().enumerate() {
+            last[k] = i;
+        }
+        self.order
+            .names
+            .iter()
+            .cloned()
+            .zip(self.ids)
+            .enumerate()
+            .map(|(i, (key, k))| {
+                let value = if last[k] == i {
+                    std::mem::take(&mut self.patterns[k])
+                } else {
+                    self.patterns[k].clone()
+                };
+                (key, value)
+            })
+            .collect()
+    }
+}
+
+/// Cost a tentative placement without deep-copying a mask group's
+/// class maps for every layer. The public plan always owns its maps.
+pub(super) struct Trial {
+    plan: Plan,
+    layers: SharedLayers,
+    pub(super) step: StepResult,
+    objective_s: f64,
+    mip_gap: f64,
+}
+
+impl From<Placed> for Trial {
+    fn from(p: Placed) -> Self {
+        Self {
+            plan: p.plan,
+            layers: SharedLayers::default(),
+            step: p.step,
+            objective_s: p.objective_s,
+            mip_gap: p.mip_gap,
+        }
+    }
+}
+
+impl Trial {
+    pub(super) fn stages(&self, n: u32) -> Result<Vec<u32>, CostError> {
+        self.plan.stages(n)
+    }
+
+    /// Reading the public plan (including a TTFT check) is the first
+    /// point at which distinct copies of all layer maps are needed.
+    pub(super) fn full_plan(&mut self) -> &Plan {
+        if !self.layers.ids.is_empty() {
+            self.plan.layer_placement = std::mem::take(&mut self.layers).expand();
+        }
+        &self.plan
+    }
+    pub(super) fn finish(mut self) -> Placed {
+        self.full_plan();
+        Placed {
+            plan: self.plan,
+            step: self.step,
+            objective_s: self.objective_s,
+            mip_gap: self.mip_gap,
+        }
+    }
+}
+
 /// Canonical key for a pipeline stage's aggregated LP (per-type counts + boundary roles).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct StageLpKey {
@@ -357,11 +508,26 @@ pub(crate) struct StageMilpKey {
     has_head: bool,
 }
 
+/// A mask group assigns the same three tier distributions to every
+/// occurrence. Store those maps once, preserving canonical layer order
+/// separately. Materialize the public layer maps only for the placed plan.
+#[derive(Clone, Debug)]
+struct StageLayers {
+    patterns: Vec<[Fractions; 3]>,
+    order: Vec<usize>,
+}
+
+impl StageLayers {
+    fn iter(&self) -> impl Iterator<Item = &[Fractions; 3]> {
+        self.order.iter().map(|&i| &self.patterns[i])
+    }
+}
+
 /// Solved per-stage placement fractions and objective (microseconds).
 #[derive(Clone, Debug)]
 pub(crate) struct StageSolution {
     /// Per-layer `(weights, expert, kv)` tier fractions, length = stage layer count.
-    layers: Vec<[Fractions; 3]>,
+    layers: StageLayers,
     /// LM head tier fractions (present when `has_head`).
     head: Option<Fractions>,
     /// Embedding tier fractions (present when `has_emb`).
@@ -403,7 +569,7 @@ struct MaskCols {
     x_cols: Vec<Vec<(usize, usize)>>,
 }
 
-pub(crate) type StageMilpCache = HashMap<StageMilpKey, Option<StageSolution>>;
+pub(crate) type StageMilpCache = HashMap<StageMilpKey, Option<Arc<StageSolution>>>;
 
 /// Precomputed placement context for one `(plan_split, padded_state, mode)`, reused across
 /// capacity bounds, LP relaxation, MILP placement, and `rebalance` rounds.
@@ -412,7 +578,7 @@ pub(crate) struct PlacementContext<'c, 'a> {
     cm: &'c CostModel<'a>,
     plan: Plan,
     mode: Mode,
-    tiers: Vec<String>,
+    tiers: Arc<[String]>,
     tier_path: Vec<usize>,
     tier_limits: Vec<f64>,
     tier_read_cost: Vec<[f64; 3]>,
@@ -460,7 +626,7 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
         let no_host_kv = engine && !mv.m.capabilities.decode_from_host;
         let weights_bound = mv.weights_bound();
 
-        let tiers: Vec<String> = mv.tier_order().map(str::to_owned).collect();
+        let tiers: Arc<[String]> = mv.tier_order().map(str::to_owned).collect();
         let tier_path: Vec<usize> = (0..nt).map(|t| mv.tier_path_idx(t)).collect();
         let tier_limits = cm.tier_limits_slice().to_vec();
 
@@ -628,6 +794,11 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
             path_bw.push(bw);
         }
 
+        let key = self.capacity_signature(sizes, all_bw_up, weights_bound, &path_bw);
+        if let Some(Answer::Bound(v)) = STAGES.get(&key) {
+            return Some(v);
+        }
+
         let mut bw_levels: Vec<f64> = path_bw.iter().copied().filter(|&b| b > 0.0).collect();
         bw_levels.sort_by(|a, b| b.total_cmp(a));
         bw_levels.dedup();
@@ -655,12 +826,23 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
 
         let mut total_s = 0.0;
         let mut start = 0usize;
+        // Boundary stages have separate terms. Equal interior stages use
+        // exactly the same inputs. Still add every contribution in order.
+        let mut inner: Option<(&[usize], f64)> = None;
         let mut items: Vec<(f64, f64)> = Vec::new();
         for (s, &n) in sizes.iter().enumerate() {
             let slice = &layer_types[start..start + n as usize];
             start += n as usize;
             let has_emb = s == 0;
             let has_head = s == last;
+            if !has_emb
+                && !has_head
+                && let Some((before, value)) = inner
+                && slice == before
+            {
+                total_s = add_down(total_s, value);
+                continue;
+            }
             if !self.stage_feasible_precheck(slice, has_emb, has_head) {
                 return None;
             }
@@ -685,22 +867,6 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
             let mut stage_lb = stage_roof;
             if bw_levels.len() > 1 {
                 items.clear();
-                for &tid in slice {
-                    let lt = &self.type_terms[tid];
-                    for c in 0..3 {
-                        if lt.stored[c] > 0.0 {
-                            items.push((div_down(lt.read[c], lt.stored[c]), lt.stored[c]));
-                        }
-                    }
-                }
-                if has_head && self.head_bytes > 0.0 {
-                    items.push((1.0, self.head_bytes));
-                }
-                if has_emb && !self.tied_shared && self.emb_bytes > 0.0 {
-                    items.push((0.0, self.emb_bytes));
-                }
-                items.sort_by(|a, b| a.0.total_cmp(&b.0));
-
                 for &thr in &bw_levels {
                     let mut fast_cap = 0.0;
                     let mut slow_bw_sum = 0.0;
@@ -723,6 +889,24 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
                     if excess <= 0.0 {
                         continue;
                     }
+                    // Only a spill needs the fractional-knapsack order.
+                    if items.is_empty() {
+                        for &tid in slice {
+                            let lt = &self.type_terms[tid];
+                            for c in 0..3 {
+                                if lt.stored[c] > 0.0 {
+                                    items.push((div_down(lt.read[c], lt.stored[c]), lt.stored[c]));
+                                }
+                            }
+                        }
+                        if has_head && self.head_bytes > 0.0 {
+                            items.push((1.0, self.head_bytes));
+                        }
+                        if has_emb && !self.tied_shared && self.emb_bytes > 0.0 {
+                            items.push((0.0, self.emb_bytes));
+                        }
+                        items.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    }
                     let mut rem = excess;
                     let mut forced_read = 0.0;
                     for &(ratio, bytes) in &items {
@@ -736,8 +920,13 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
                     stage_lb = stage_lb.max(div_down(forced_read, slow_bw_sum));
                 }
             }
-            total_s = add_down(total_s, add_down(stage_lb, stage_const));
+            let value = add_down(stage_lb, stage_const);
+            if !has_emb && !has_head {
+                inner = Some((slice, value));
+            }
+            total_s = add_down(total_s, value);
         }
+        STAGES.put(key, Answer::Bound(total_s));
         Some(total_s)
     }
 
@@ -991,7 +1180,16 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
             let stage_obj = if let Some(&cached) = cache.get(&key) {
                 cached
             } else {
-                let res = self.solve_stage_lp(&key)?;
+                let signature = self.stage_signature(&key.counts, has_emb, has_head, true);
+                let res = if let Some(Answer::Bound(v)) = STAGES.get(&signature) {
+                    Some(v)
+                } else {
+                    let value = self.solve_stage_lp(&key)?;
+                    if let Some(v) = value {
+                        STAGES.put(signature, Answer::Bound(v));
+                    }
+                    value
+                };
                 cache.insert(key, res);
                 res
             };
@@ -1069,7 +1267,7 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
     fn tied_emb_fraction(
         &self,
         slice: &[usize],
-        layers: &[[Fractions; 3]],
+        layers: &StageLayers,
         head: Option<&Fractions>,
     ) -> Option<Fractions> {
         let Some(hf) = head else {
@@ -1079,7 +1277,7 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
             return Some(hf.clone());
         }
         let mut used = vec![0.0; self.tiers.len()];
-        for (&tid, lf) in slice.iter().zip(layers) {
+        for (&tid, lf) in slice.iter().zip(layers.iter()) {
             let lt = &self.type_terms[tid];
             for c in 0..3 {
                 for (name, &f) in &lf[c] {
@@ -1497,7 +1695,8 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
 
         // Reconstruct per-type layer lists in canonical order (decision 0017): groups that use
         // `first_slow_path` go to the type's latest layers, and within each, slower groups later.
-        let mut per_type_layers: Vec<Vec<[Fractions; 3]>> = vec![Vec::new(); n_types];
+        let mut patterns = Vec::new();
+        let mut per_type_layers: Vec<Vec<usize>> = vec![Vec::new(); n_types];
         {
             let mut buf = vec![0.0; nt];
             for (ti, info) in type_infos.iter().enumerate() {
@@ -1545,21 +1744,21 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
                 let out = &mut per_type_layers[info.tid];
                 out.reserve(info.cnt);
                 for (_, _, count, fracs) in groups {
-                    for _ in 0..count {
-                        out.push(fracs.clone());
-                    }
+                    out.extend(std::iter::repeat_n(patterns.len(), count));
+                    patterns.push(fracs);
                 }
             }
         }
 
         let mut cursors = vec![0usize; n_types];
-        let mut layers = Vec::with_capacity(slice.len());
+        let mut order = Vec::with_capacity(slice.len());
         for &tid in slice {
             let idx = cursors[tid];
             cursors[tid] += 1;
-            layers.push(per_type_layers[tid][idx].clone());
+            order.push(per_type_layers[tid][idx]);
         }
 
+        let layers = StageLayers { patterns, order };
         let head = has_head.then(|| self.to_fractions(&xs[xh_base..xh_base + nt]));
         let emb = if need_xe_vars {
             Some(self.to_fractions(&xs[xe_base..xe_base + nt]))
@@ -1878,11 +2077,13 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
         } else {
             (0..nl).collect()
         };
-        let mut layers = Vec::with_capacity(nl);
-        for l in order {
+        let mut patterns = Vec::with_capacity(nl);
+
+        for l in 0..nl {
             let get = |c: usize| self.to_fractions(&xs[(l * 3 + c) * nt..(l * 3 + c + 1) * nt]);
-            layers.push([get(0), get(1), get(2)]);
+            patterns.push([get(0), get(1), get(2)]);
         }
+        let layers = StageLayers { patterns, order };
         let head = has_head.then(|| self.to_fractions(&xs[xh_base..xh_base + nt]));
         let emb = if need_xe_vars {
             Some(self.to_fractions(&xs[xe_base..xe_base + nt]))
@@ -1903,6 +2104,23 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
     }
 
     fn solve_stage_milp(
+        &self,
+        slice: &[usize],
+        has_emb: bool,
+        has_head: bool,
+    ) -> Result<Option<Arc<StageSolution>>, CostError> {
+        let key = self.stage_signature(slice, has_emb, has_head, false);
+        if let Some(Answer::Placed(sol)) = STAGES.get(&key) {
+            return Ok(Some(sol));
+        }
+        let sol = self.solve_fresh(slice, has_emb, has_head)?.map(Arc::new);
+        if let Some(answer) = &sol {
+            STAGES.put(key, Answer::Placed(Arc::clone(answer)));
+        }
+        Ok(sol)
+    }
+
+    fn solve_fresh(
         &self,
         slice: &[usize],
         has_emb: bool,
@@ -1948,7 +2166,9 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
         eval_state: &State,
     ) -> Result<Option<Placed>, CostError> {
         let mut stage_cache = StageMilpCache::new();
-        self.place_for_stages_cached(plan_override, eval_state, &mut stage_cache)
+        Ok(self
+            .trial(plan_override, eval_state, &mut stage_cache)?
+            .map(Trial::finish))
     }
 
     // Only for an empty cache, before the first placement of a split.
@@ -1985,6 +2205,19 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
                 }
             }
         }
+        // Handle solved stages before starting any helper. The common
+        // placement loop still visits stages in the original order.
+        keys.retain(|k| {
+            let signature = self.stage_signature(&k.types, k.has_emb, k.has_head, false);
+            if let Some(Answer::Placed(sol)) = STAGES.get(&signature) {
+                cache.insert(k.clone(), Some(sol));
+                return false;
+            }
+            true
+        });
+        if keys.is_empty() {
+            return Ok(());
+        }
         let solve = |k: &StageMilpKey| self.solve_stage_milp(&k.types, k.has_emb, k.has_head);
         std::thread::scope(|scope| {
             let mut jobs = Vec::new();
@@ -2008,12 +2241,12 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
 
     /// Place `plan_override`, reusing solved per-stage MILP results in `stage_cache` across
     /// identical stages and rebalance rounds.
-    pub(crate) fn place_for_stages_cached(
+    pub(super) fn trial(
         &self,
         plan_override: &Plan,
         eval_state: &State,
         stage_cache: &mut StageMilpCache,
-    ) -> Result<Option<Placed>, CostError> {
+    ) -> Result<Option<Trial>, CostError> {
         let nl = self.cm.model.layers.len();
         #[allow(clippy::cast_possible_truncation)]
         let sizes = plan_override.stages(nl as u32)?;
@@ -2055,27 +2288,36 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
 
         let mut fun = 0.0;
         let mut mip_gap: f64 = 0.0;
-        let mut layer_placement = BTreeMap::new();
+        let mut layer_placement = SharedLayers::new(self.cm);
         let mut placement = plan_override.placement.clone();
         let mut layer_idx = 0usize;
         for key in &stage_keys {
             let sol = stage_cache[key].as_ref().expect("stage solved");
             fun += sol.obj_us;
             mip_gap = mip_gap.max(sol.gap);
-            for fracs in &sol.layers {
+            // Each pattern belongs to a single layer type. That type
+            // includes the entire tensor list, so its classes agree too.
+            let mut maps = vec![None; sol.layers.patterns.len()];
+            for &id in &sol.layers.order {
                 let layer = &self.cm.model.layers[layer_idx];
-                let mut classes: BTreeMap<String, Fractions> = BTreeMap::new();
-                for t in &layer.tensors {
-                    if t.shard != Shard::Expert {
-                        classes.insert(
-                            super::step::class_name(t.class).to_owned(),
-                            fracs[0].clone(),
-                        );
+                let shared = maps[id].get_or_insert_with(|| {
+                    let fracs = &sol.layers.patterns[id];
+                    let mut classes = BTreeMap::new();
+                    for t in &layer.tensors {
+                        if t.shard != Shard::Expert {
+                            classes.insert(
+                                super::step::class_name(t.class).to_owned(),
+                                fracs[0].clone(),
+                            );
+                        }
                     }
-                }
-                classes.insert("expert".into(), fracs[1].clone());
-                classes.insert("kv".into(), fracs[2].clone());
-                layer_placement.insert(layer.index.to_string(), classes);
+                    classes.insert("expert".into(), fracs[1].clone());
+                    classes.insert("kv".into(), fracs[2].clone());
+                    let k = layer_placement.patterns.len();
+                    layer_placement.patterns.push(classes);
+                    k
+                });
+                layer_placement.ids[layer_placement.order.slots[layer_idx]] = *shared;
                 layer_idx += 1;
             }
             if let Some(head) = &sol.head {
@@ -2089,20 +2331,22 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
             }
         }
         let placed = Plan {
-            layer_placement,
+            layer_placement: BTreeMap::new(),
             placement,
             default_placement: Some([(self.tiers[0].clone(), 1.0)].into_iter().collect()),
             expert_tiers: None,
             ..plan_override.clone()
         };
-        let step = self.cm.step_with_cache(
+        let step = self.cm.step_with_layers(
             &placed,
             eval_state,
             self.mode == Mode::Hal,
             self.emax_cache,
+            Some(&layer_placement),
         )?;
         let objective_s = fun / US + self.constant()?;
-        Ok(Some(Placed {
+        Ok(Some(Trial {
+            layers: layer_placement,
             plan: placed,
             step,
             objective_s,
@@ -3915,9 +4159,10 @@ mod tests {
                 ctx.prime_stages(&sizes, &mut cache, slots).unwrap();
                 assert_eq!(cache.len(), if round == 0 { primed } else { 3 });
                 let got = ctx
-                    .place_for_stages_cached(&plan, &state, &mut cache)
+                    .trial(&plan, &state, &mut cache)
                     .unwrap()
-                    .unwrap();
+                    .unwrap()
+                    .finish();
                 assert_eq!(cache.len(), 3); // embedding, common middle stages, head
                 assert_eq!(serial.plan.placement, got.plan.placement);
                 assert_eq!(serial.plan.layer_placement, got.plan.layer_placement);
@@ -4006,6 +4251,181 @@ mod tests {
             HighsModelStatus::UnboundedOrInfeasible,
         ] {
             assert!(matches!(solver_failed(st), CostError::Solver(_)), "{st:?}");
+        }
+    }
+
+    #[test]
+    fn stage_reuse_checks_coefficients_and_solver_path() {
+        let (model, machine) = load_case("llama-3.1-8b", "h100x8-nvlink");
+        let cm = CostModel::new(&model, &machine, Calib::default());
+        let plan = Plan {
+            tp: 2,
+            pp: 4,
+            ..Plan::default()
+        };
+        let state = State {
+            contexts: vec![2048.0; 8],
+            ..State::default()
+        };
+        let mut ctx =
+            PlacementContext::new(&cm, &plan, &cm.padded(&state).unwrap(), Mode::Hal).unwrap();
+        let ids = ctx.layer_types[..8].to_vec();
+        let key = ctx.stage_signature(&ids, true, false, false);
+        assert_ne!(key, ctx.stage_signature(&ids, false, true, false));
+        assert_ne!(key, ctx.stage_signature(&ids, true, false, true));
+        assert_ne!(key, ctx.stage_signature(&ids[..7], true, false, false));
+
+        TEST_SOLVER_PATH.with(|s| s.set((true, 7)));
+        let other = ctx.stage_signature(&ids, true, false, false);
+        TEST_SOLVER_PATH.with(|s| s.set((false, 0)));
+        assert_ne!(key, other);
+
+        let original = ctx.type_terms[ids[0]].read[2];
+        ctx.type_terms[ids[0]].read[2] = original.next_up();
+        assert_ne!(key, ctx.stage_signature(&ids, true, false, false));
+        ctx.type_terms[ids[0]].read[2] = original;
+        assert_eq!(key, ctx.stage_signature(&ids, true, false, false));
+        let old = ctx.tier_limits[0];
+        ctx.tier_limits[0] = old.next_down();
+        assert_ne!(key, ctx.stage_signature(&ids, true, false, false));
+        ctx.tier_limits[0] = old;
+        ctx.path_lat_us[0] = -0.0;
+        let negative = ctx.stage_signature(&ids, true, false, false);
+        ctx.path_lat_us[0] = 0.0;
+        assert_ne!(negative, ctx.stage_signature(&ids, true, false, false));
+    }
+
+    #[test]
+    fn capacity_key_includes_partition_shared_rates_and_constants() {
+        let (model, machine) = load_case("llama-3.1-8b", "h100x8-nvlink");
+        let cm = CostModel::new(&model, &machine, Calib::default());
+        let plan = Plan {
+            tp: 2,
+            pp: 4,
+            ..Plan::default()
+        };
+        let state = State {
+            contexts: vec![2048.0; 8],
+            ..State::default()
+        };
+        let mut ctx =
+            PlacementContext::new(&cm, &plan, &cm.padded(&state).unwrap(), Mode::Hal).unwrap();
+        let sizes = plan.stages(32).unwrap();
+        let signature =
+            |ctx: &PlacementContext<'_, '_>| ctx.capacity_signature(&sizes, 2.0, false, &[1.0]);
+        let key = signature(&ctx);
+        assert_ne!(
+            key,
+            ctx.stage_signature(ctx.layer_types, false, false, true)
+        );
+        assert_ne!(
+            key,
+            ctx.capacity_signature(&[7, 9, 8, 8], 2.0, false, &[1.0])
+        );
+        assert_ne!(key, ctx.capacity_signature(&sizes, 2.0, true, &[1.0]));
+        assert_ne!(
+            key,
+            ctx.capacity_signature(&sizes, 2.0, false, &[1.0_f64.next_up()])
+        );
+        assert_ne!(
+            key,
+            ctx.capacity_signature(&sizes, 2.0_f64.next_down(), false, &[1.0])
+        );
+        let norm = ctx.norms.head;
+        ctx.norms.head = norm.next_up();
+        assert_ne!(key, signature(&ctx));
+        ctx.norms.head = norm;
+        ctx.type_terms[0].t_const = ctx.type_terms[0].t_const.next_up();
+        assert_ne!(key, signature(&ctx));
+    }
+
+    #[test]
+    fn compact_layers_keep_public_indices_and_step_results() {
+        let (mut model, machine) = load_case("llama-3.1-8b", "h100x8-nvlink");
+        // Public inventories need not be contiguous or have distinct indices.
+        model.layers[0].index = u32::MAX;
+        model.layers[1].index = 12;
+        let cm = CostModel::new(&model, &machine, Calib::default());
+        let plan = Plan {
+            tp: 2,
+            pp: 4,
+            ..Plan::default()
+        };
+        let state = State {
+            contexts: vec![1513.0; 3],
+            ..State::default()
+        };
+        for mode in [Mode::Hal, Mode::Engine] {
+            let ctx = PlacementContext::new(&cm, &plan, &cm.padded(&state).unwrap(), mode).unwrap();
+            let mut trial = ctx
+                .trial(&plan, &state, &mut StageMilpCache::new())
+                .unwrap()
+                .unwrap();
+            let full = trial.full_plan().clone();
+            assert_eq!(trial.full_plan(), &full);
+            let placed = trial.finish();
+            assert_eq!(placed.plan, full);
+            assert!(full.layer_placement.contains_key(&u32::MAX.to_string()));
+            assert_eq!(full.layer_placement.len(), model.layers.len() - 1);
+            let step = cm.step(&full, &state, mode == Mode::Hal).unwrap();
+            assert_eq!(format!("{step:?}"), format!("{:?}", placed.step));
+        }
+    }
+
+    #[test]
+    fn replacing_the_inventory_refreshes_public_layer_keys() {
+        let (original, machine) = load_case("llama-3.1-8b", "h100x8-nvlink");
+        let mut changed = original.clone();
+        for layer in &mut changed.layers {
+            layer.index += 1001;
+        }
+        let mut cm = CostModel::new(&original, &machine, Calib::default());
+        let plan = Plan {
+            tp: 2,
+            pp: 4,
+            ..Plan::default()
+        };
+        let state = State {
+            contexts: vec![4096.0; 8],
+            ..State::default()
+        };
+        for model in [&original, &changed, &changed, &original] {
+            cm.model = model;
+            let fresh = CostModel::new(model, &machine, Calib::default());
+            for mode in [Mode::Hal, Mode::Engine] {
+                let placed = cm.place(&plan, &state, mode).unwrap().unwrap();
+                let expected = fresh.place(&plan, &state, mode).unwrap().unwrap();
+                assert_eq!(placed.plan, expected.plan);
+                let step = cm.step(&expected.plan, &state, mode == Mode::Hal).unwrap();
+                assert_eq!(format!("{step:?}"), format!("{:?}", expected.step));
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_stages_match_independent_solves_when_the_workload_changes() {
+        let (model, machine) = load_case("llama-3.1-8b", "h100x8-nvlink");
+        let cm = CostModel::new(&model, &machine, Calib::default());
+        let plan = Plan {
+            tp: 2,
+            pp: 4,
+            ..Plan::default()
+        };
+        for (batch, len) in [(8, 2048.0), (2, 513.0), (8, 2048.0)] {
+            let state = State {
+                contexts: vec![len; batch],
+                ..State::default()
+            };
+            for mode in [Mode::Hal, Mode::Engine] {
+                let ctx =
+                    PlacementContext::new(&cm, &plan, &cm.padded(&state).unwrap(), mode).unwrap();
+                for (emb, head) in [(true, false), (false, false), (false, true)] {
+                    let ids = &ctx.layer_types[..8];
+                    let fresh = ctx.solve_fresh(ids, emb, head).unwrap().unwrap();
+                    let reused = ctx.solve_stage_milp(ids, emb, head).unwrap().unwrap();
+                    assert_eq!(format!("{fresh:?}"), format!("{reused:?}"));
+                }
+            }
         }
     }
 }

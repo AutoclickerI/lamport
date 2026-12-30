@@ -11,7 +11,7 @@ use std::collections::{BinaryHeap, HashMap};
 
 use super::inventory::Inventory;
 use super::placement::{
-    Mode, Placed, PlacementContext, StageMilpCache, add_down, div_down, mul_down,
+    Mode, Placed, PlacementContext, StageMilpCache, Trial, add_down, div_down, mul_down,
 };
 use super::step::{StepLoad, UniformEmaxCache, UniformMemo};
 use super::{CostError, CostModel, Plan, State};
@@ -558,16 +558,17 @@ impl CostModel<'_> {
         ctx: &PlacementContext<'_, '_>,
     ) -> Result<Placed, CostError> {
         let mut stage_cache = StageMilpCache::new();
-        Self::rebalance_with_ctx_cached(split, placed, eval_state, ctx, &mut stage_cache)
+        Self::rebalance_with_ctx_cached(split, placed.into(), eval_state, ctx, &mut stage_cache)
+            .map(Trial::finish)
     }
 
     fn rebalance_with_ctx_cached(
         split: &Plan,
-        mut placed: Placed,
+        mut placed: Trial,
         eval_state: &State,
         ctx: &PlacementContext<'_, '_>,
         stage_cache: &mut StageMilpCache,
-    ) -> Result<Placed, CostError> {
+    ) -> Result<Trial, CostError> {
         for _ in 0..3 {
             let step = &placed.step;
             let mut t: Vec<f64> = step.layers.iter().map(|lc| lc.t_layer).collect();
@@ -576,7 +577,7 @@ impl CostModel<'_> {
                 *first += ctx.norms.embedding;
             }
             #[allow(clippy::cast_possible_truncation)]
-            let sizes = placed.plan.stages(t.len() as u32)?;
+            let sizes = placed.stages(t.len() as u32)?;
             let last: usize = sizes[..sizes.len() - 1].iter().map(|&n| n as usize).sum();
             let tail = (step.stage_times[sizes.len() - 1] - t[last..].iter().sum::<f64>()).max(0.0);
             let new = balance_stages(&t, tail, split.pp as usize);
@@ -587,7 +588,7 @@ impl CostModel<'_> {
                 stage_layers: Some(new),
                 ..split.clone()
             };
-            match ctx.place_for_stages_cached(&cand, eval_state, stage_cache) {
+            match ctx.trial(&cand, eval_state, stage_cache) {
                 Ok(Some(r)) if r.step.feasible && r.step.tpot < placed.step.tpot => placed = r,
                 Ok(_) | Err(CostError::Plan(_)) => break,
                 Err(e) => return Err(e),
@@ -894,8 +895,8 @@ impl CostModel<'_> {
         let reuse = (!emax_cache.is_empty()).then_some(&emax_cache);
         let n = scored.len();
         scored.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        let (mut best, mut placed, mut pruned): (Option<Placed>, usize, usize) = (None, 0, 0);
-        let mut feasible: Vec<Placed> = Vec::new();
+        let (mut best, mut placed, mut pruned): (Option<Trial>, usize, usize) = (None, 0, 0);
+        let mut feasible: Vec<Trial> = Vec::new();
 
         // Best-first branch-and-bound on the certified downward-rounded LP relaxation when pruning
         // even-stage searches: the even-split LP strictly bounds every even-stage placement.
@@ -1003,19 +1004,22 @@ impl CostModel<'_> {
                     pruned += 1;
                     continue;
                 }
-                let r = match cand.ctx.place_for_stages(&cand.plan, &cand.gst) {
+                let r = match cand
+                    .ctx
+                    .trial(&cand.plan, &cand.gst, &mut StageMilpCache::new())
+                {
                     Ok(r) => r,
                     Err(CostError::Plan(_)) => continue,
                     Err(e) => return Err(e),
                 };
                 placed += 1;
-                let Some(r) = r.filter(|r| r.step.feasible) else {
+                let Some(mut r) = r.filter(|r| r.step.feasible) else {
                     continue;
                 };
                 if let Some(l) = ttft {
                     let t = crate::analysis::unloaded_ttft(
                         self,
-                        &r.plan,
+                        r.full_plan(),
                         l.prompt_tokens,
                         l.images,
                         mode == Mode::Hal,
@@ -1149,7 +1153,7 @@ impl CostModel<'_> {
                     let from_worker = ready.is_some();
                     let mut stage_cache = StageMilpCache::new();
                     let result = if let Some((_, p)) = ready {
-                        Ok(Some(p))
+                        Ok(Some(Trial::from(p)))
                     } else {
                         // Do not chain speculative jobs while the caller only replays
                         // results. Leave the next placement for the caller to solve
@@ -1194,9 +1198,7 @@ impl CostModel<'_> {
                             0
                         };
                         ctx.prime_stages(&even_sizes, &mut stage_cache, idle)
-                            .and_then(|()| {
-                                ctx.place_for_stages_cached(&plan, &gst, &mut stage_cache)
-                            })
+                            .and_then(|()| ctx.trial(&plan, &gst, &mut stage_cache))
                     };
                     let r = match result {
                         Ok(r) => r,
@@ -1219,7 +1221,7 @@ impl CostModel<'_> {
                     if let Some(x) =
                         exact_res.filter(|x| r.as_ref().is_none_or(|e| x.step.tpot < e.step.tpot))
                     {
-                        r = Some(x);
+                        r = Some(x.into());
                     }
                     let Some(mut r) = r else {
                         continue;
@@ -1257,7 +1259,7 @@ impl CostModel<'_> {
                     if let Some(l) = ttft {
                         let t = crate::analysis::unloaded_ttft(
                             self,
-                            &r.plan,
+                            r.full_plan(),
                             l.prompt_tokens,
                             l.images,
                             mode == Mode::Hal,
@@ -1287,8 +1289,8 @@ impl CostModel<'_> {
             ties.sort_by(|a, b| a.step.tpot.total_cmp(&b.step.tpot));
         }
         Ok(SearchResult {
-            best,
-            ties,
+            best: best.map(Trial::finish),
+            ties: ties.into_iter().map(Trial::finish).collect(),
             candidates: n,
             placed,
             pruned,
@@ -1425,9 +1427,7 @@ impl<'s> Lookahead<'s, '_> {
                     .solve_bounds(&ctx, &plan, &padded, &sizes, budget, capacity)
                     .ok()??;
                 let mut cache = StageMilpCache::new();
-                let mut placed = ctx
-                    .place_for_stages_cached(&plan, &gst, &mut cache)
-                    .ok()??;
+                let mut placed = ctx.trial(&plan, &gst, &mut cache).ok()??;
                 if placed.step.feasible && plan.pp > 1 {
                     if mode != Mode::Hal || cm.mv.num_paths() > 5 {
                         cache.clear();
@@ -1436,7 +1436,7 @@ impl<'s> Lookahead<'s, '_> {
                         CostModel::rebalance_with_ctx_cached(&plan, placed, &gst, &ctx, &mut cache)
                             .ok()?;
                 }
-                Some((bounds, placed))
+                Some((bounds, placed.finish()))
             }) else {
                 break;
             };
@@ -1466,7 +1466,7 @@ struct EvaluatedCandidate {
     order: usize,
     split_bound: f64,
     lp_bound: f64,
-    placed: Placed,
+    placed: Trial,
 }
 
 /// Priority-queue entry ordered by smallest `(lp_bound, order)` (min-heap via reversed `Ord`).

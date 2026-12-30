@@ -8,6 +8,7 @@ Notable changes per release. Release notes with examples are on the [releases pa
 
 ### Changed
 - **Repeated searches are answered from memory** (#461): `CostModel.plan` keeps its results for the life of the process, keyed by a hash of the machine as loaded, the calibration, the model and every search argument. A search's result depends on nothing else, and sizing asks for the same one many times: across batch sizes and instance counts, the rates of a mix, and each new sizer built for the same machine. In two of the slowest test files, 1,021 searches held 540 distinct ones, and the repeats were 71% of the search time. Results are bounded at 4,096 entries and 256 MiB, oldest out first. `LAMPORT_PLAN_CACHE=0` turns it off; `lamport._core.clear_plan_cache()` empties it.
+- **Split search** reuses capacity bounds and stage solutions with a reported gap of zero across searches in the same process. Each shard charges entries, coefficients, tier names and solver results against a fixed storage budget. The existing plan cache bypass and `lamport._core.clear_plan_cache()` also cover these entries. The planner expands per-layer maps when a result needs them.
 
 ## 0.5.0 (2026-12-28)
 

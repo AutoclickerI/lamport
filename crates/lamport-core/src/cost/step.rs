@@ -13,8 +13,76 @@ use crate::model::TensorClass;
 use super::activation::{OuterNorms, PrefillCost};
 use super::experts;
 use super::inventory::{Inventory, Layer, MoeShape, Shard};
+use super::placement::SharedLayers;
 use super::stats::{expected_max_normal, expected_max_normal_from_groups, touched_probability};
 use super::{Calib, CostError, Fractions, LayerCost, MachineView, Plan, State, StepResult};
+
+/// The quadrature depends only on ordered device moments. Keep the
+/// expanded and grouped forms distinct: their arithmetic can differ.
+#[derive(Debug, Hash, Eq, PartialEq)]
+enum Moments {
+    Devices(Vec<(u64, u64)>),
+    Groups(Vec<(u64, u64, i32)>),
+}
+
+#[derive(Debug, Default)]
+struct Integrals {
+    terms: usize,
+    values: std::collections::HashMap<Moments, f64>,
+}
+
+#[derive(Debug, Default)]
+struct Distributions(std::sync::Mutex<Integrals>);
+
+impl Distributions {
+    const LIMIT: usize = 8192;
+
+    fn maximum(&self, means: &[f64], variances: &[f64]) -> f64 {
+        let compute = || expected_max_normal(means, variances);
+        if means.len() > Self::LIMIT || means.len() != variances.len() || means.is_empty() {
+            return compute();
+        }
+        let key = means
+            .iter()
+            .zip(variances)
+            .map(|(m, v)| (m.to_bits(), v.to_bits()))
+            .collect();
+        self.integral(Moments::Devices(key), means.len(), compute)
+    }
+
+    fn grouped(&self, groups: &[(f64, f64, i32)]) -> f64 {
+        let compute = || expected_max_normal_from_groups(groups);
+        if groups.len() > Self::LIMIT || groups.is_empty() {
+            return compute();
+        }
+        let key = groups
+            .iter()
+            .map(|&(m, v, n)| (m.to_bits(), v.to_bits(), n))
+            .collect();
+        self.integral(Moments::Groups(key), groups.len(), compute)
+    }
+
+    fn integral(&self, key: Moments, terms: usize, compute: impl FnOnce() -> f64) -> f64 {
+        if let Ok(table) = self.0.lock()
+            && let Some(&old) = table.values.get(&key)
+        {
+            return old;
+        }
+        let value = compute();
+        if value.is_finite()
+            && let Ok(mut table) = self.0.lock()
+            && !table.values.contains_key(&key)
+        {
+            if table.terms + terms > Self::LIMIT {
+                table.values.clear();
+                table.terms = 0;
+            }
+            table.terms += terms;
+            table.values.insert(key, value);
+        }
+        value
+    }
+}
 
 pub(crate) type UniformEmaxCache = std::collections::HashMap<[(u64, u64, i32); 2], f64>;
 
@@ -260,10 +328,13 @@ impl LayerGroups {
 /// The cost model for one (model, machine) pair.
 #[derive(Debug)]
 pub struct CostModel<'a> {
+    distributions: Distributions,
     /// Optional activation profile and rate resolved once per machine.
     prefill_cost: Option<PrefillCost>,
     /// The first tier alone (default placement).
     first_only: Fractions,
+    pub(super) layer_order:
+        std::sync::OnceLock<(&'a Inventory, std::sync::Arc<super::placement::LayerOrder>)>,
     groups: LayerGroups,
     prefill_groups: Option<LayerGroups>,
     /// Usable capacity bytes per tier, in tier order.
@@ -317,8 +388,10 @@ impl<'a> CostModel<'a> {
             .as_deref()
             .map(|d| Box::new(CostModel::new(d, machine, calib.clone())));
         Self {
+            distributions: Distributions::default(),
             prefill_cost,
             first_only,
+            layer_order: std::sync::OnceLock::new(),
             groups: LayerGroups::new(model, false),
             prefill_groups: prefill_cost.map(|_| LayerGroups::new(model, true)),
             tier_limits_by_idx,
@@ -528,7 +601,7 @@ impl<'a> CostModel<'a> {
     }
 
     /// Check every placement map once: fractions sum to 1 and name known tiers.
-    fn validate_plan(&self, plan: &Plan) -> Result<(), CostError> {
+    fn validate_plan(&self, plan: &Plan, layers: Option<&SharedLayers>) -> Result<(), CostError> {
         if let Some(l) = plan.lora
             && (l.adapters == 0 || l.rank == 0)
         {
@@ -560,6 +633,20 @@ impl<'a> CostModel<'a> {
         }
         if let Some(f) = &plan.default_placement {
             check("default", f)?;
+        }
+        if let Some(maps) = layers {
+            // Repeats of the same immutable map need the same checks.
+            // Keep the public map's key order, including error order.
+            let mut last: Option<&BTreeMap<String, Fractions>> = None;
+            for lp in maps.values() {
+                if last.is_some_and(|m| std::ptr::eq(lp, m)) {
+                    continue;
+                }
+                for (c, f) in lp {
+                    check(c, f)?;
+                }
+                last = Some(lp);
+            }
         }
         for lp in plan.layer_placement.values() {
             for (c, f) in lp {
@@ -848,7 +935,7 @@ impl<'a> CostModel<'a> {
                     per_expert,
                     None,
                 );
-                return Ok(expected_max_normal(&mu, &var));
+                return Ok(self.distributions.maximum(&mu, &var));
             }
             let groups = experts::uniform_contiguous_groups(
                 moe.experts as usize,
@@ -865,13 +952,13 @@ impl<'a> CostModel<'a> {
                 for (i, &(m, v, cnt)) in groups.iter().enumerate() {
                     key[i] = (m.to_bits(), v.to_bits(), cnt);
                 }
-                let evaluate = || expected_max_normal_from_groups(&groups);
+                let evaluate = || self.distributions.grouped(&groups);
                 return Ok(match c {
                     UniformMemo::Populate(map) => *map.entry(key).or_insert_with(evaluate),
                     UniformMemo::Reuse(map) => map.get(&key).copied().unwrap_or_else(evaluate),
                 });
             }
-            return Ok(expected_max_normal_from_groups(&groups));
+            return Ok(self.distributions.grouped(&groups));
         }
         let owned;
         let p: &[f64] = if let Some(s) = pop {
@@ -883,7 +970,7 @@ impl<'a> CostModel<'a> {
         };
         let groups = Self::expert_devices(moe, plan, p)?;
         let (mu, var) = experts::device_moments(&groups, p, ep_tokens, rho, per_expert, None);
-        Ok(expected_max_normal(&mu, &var))
+        Ok(self.distributions.maximum(&mu, &var))
     }
 
     pub(super) fn layer_terms_with_load_cached(
@@ -1055,7 +1142,7 @@ impl<'a> CostModel<'a> {
         let slowest = |mask: &dyn Fn(usize) -> bool| {
             let (mu, var) =
                 experts::device_moments(&groups, p, ep_tokens, rho, per_expert, Some(mask));
-            expected_max_normal(&mu, &var)
+            self.distributions.maximum(&mu, &var)
         };
         let mut tiers: Vec<&String> = tier_of.iter().collect();
         tiers.sort();
@@ -1467,7 +1554,7 @@ impl<'a> CostModel<'a> {
     /// # Panics
     /// Never: tiers are validated first.
     pub fn stage_weight_bytes(&self, plan: &Plan) -> Result<Vec<TierMap>, CostError> {
-        self.validate_plan(plan)?;
+        self.validate_plan(plan, None)?;
         #[allow(clippy::cast_possible_truncation)]
         let sizes = plan.stages(self.model.layers.len() as u32)?;
         #[allow(clippy::cast_precision_loss)]
@@ -1605,7 +1692,7 @@ impl<'a> CostModel<'a> {
         plan: &Plan,
         state: &State,
     ) -> Result<(TierMap, TierMap), CostError> {
-        self.validate_plan(plan)?;
+        self.validate_plan(plan, None)?;
         let nt = self.mv.num_tiers();
         let lp = Self::layer_override(plan, Some(layer.index));
         let mut w = vec![0.0; nt];
@@ -1887,24 +1974,25 @@ impl<'a> CostModel<'a> {
     /// # Errors
     /// [`CostError`] if the plan or state is inconsistent with the model or machine.
     pub fn step(&self, plan: &Plan, state: &State, hal: bool) -> Result<StepResult, CostError> {
-        self.step_with_cache(plan, state, hal, None)
+        self.step_with_layers(plan, state, hal, None, None)
     }
 
-    pub(super) fn step_with_cache(
+    pub(super) fn step_with_layers(
         &self,
         plan: &Plan,
         state: &State,
         hal: bool,
         emax: Option<&UniformEmaxCache>,
+        layers: Option<&SharedLayers>,
     ) -> Result<StepResult, CostError> {
         let Some((b, sq)) = self.bucket(state)? else {
-            return self.step_inner(plan, state, hal, None, emax);
+            return self.step_inner(plan, state, hal, None, emax, layers);
         };
         let padded = State {
             contexts: vec![f64::from(sq); b as usize],
             ..state.clone()
         };
-        let mut r = self.step_inner(plan, &padded, hal, None, emax)?;
+        let mut r = self.step_inner(plan, &padded, hal, None, emax, layers)?;
         #[allow(clippy::cast_precision_loss)]
         let real = state.batch() as f64;
         r.throughput = f64::from(plan.groups_in_flight) * real * r.tokens_per_step / r.cycle;
@@ -1935,7 +2023,7 @@ impl<'a> CostModel<'a> {
         }
         #[allow(clippy::cast_precision_loss)]
         let rows = state.contexts.len() as f64 + prompts as f64;
-        self.step_inner(plan, state, false, Some(rows), None)
+        self.step_inner(plan, state, false, Some(rows), None, None)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1946,8 +2034,9 @@ impl<'a> CostModel<'a> {
         hal: bool,
         sampled_rows: Option<f64>,
         emax: Option<&UniformEmaxCache>,
+        layers: Option<&SharedLayers>,
     ) -> Result<StepResult, CostError> {
-        self.validate_plan(plan)?;
+        self.validate_plan(plan, layers)?;
         if plan.devices() > self.mv.m.device_count {
             return Err(CostError::Plan(format!(
                 "plan uses {} devices; machine has {}",
@@ -1959,7 +2048,7 @@ impl<'a> CostModel<'a> {
         let sizes = plan.stages(self.model.layers.len() as u32)?;
         let load = StepLoad::new(state, plan);
         let nt = self.mv.num_tiers();
-        let has_lp = !plan.layer_placement.is_empty();
+        let index = (!plan.layer_placement.is_empty()).then(|| self.ordered_layers());
         // Cache per unique (layer_type_id, layer_placement_override).
         let mut cache: Vec<CachedLayerEntry<'_>> = Vec::new();
         let mut costs = Vec::with_capacity(self.model.layers.len());
@@ -1982,15 +2071,34 @@ impl<'a> CostModel<'a> {
         for (s, &n) in sizes.iter().enumerate() {
             let mut total = 0.0;
             stage_cap.fill(0.0);
-            for offset in 0..n as usize {
-                let li = idx + offset;
-                let layer = &self.model.layers[li];
-                let tid = layer_types[li];
-                let lp = if has_lp {
-                    Self::layer_override(plan, Some(layer.index))
+            let lookup = |i| {
+                if let Some(maps) = layers {
+                    Some(maps.get(i))
+                } else if let Some(by_index) = &index {
+                    plan.layer_placement.get(by_index.name(i))
                 } else {
                     None
-                };
+                }
+            };
+            let mut li = idx;
+            let stop = idx + n as usize;
+            let mut next = if li < stop { lookup(li) } else { None };
+            while li < stop {
+                let layer = &self.model.layers[li];
+                let tid = layer_types[li];
+                let lp = next;
+                // Consecutive layers with the same borrowed override need
+                // only one lookup. Keep the first distinct one for next time.
+                let mut end = li + 1;
+                while end < stop {
+                    next = lookup(end);
+                    if layer_types[end] != tid
+                        || lp.map(std::ptr::from_ref) != next.map(std::ptr::from_ref)
+                    {
+                        break;
+                    }
+                    end += 1;
+                }
                 let entry_idx = if let Some(pos) = cache
                     .iter()
                     .position(|(t, l, _, _, _)| *t == tid && lp_eq(*l, lp))
@@ -2010,15 +2118,18 @@ impl<'a> CostModel<'a> {
                     cache.len() - 1
                 };
                 let (_, _, c, not_ok, cap_adds) = &cache[entry_idx];
-                costs.push(LayerCost {
-                    index: layer.index,
-                    ..c.clone()
-                });
                 engine_ok &= !*not_ok;
-                total += c.t_layer;
-                for &(ti, delta) in cap_adds {
-                    stage_cap[ti] += delta;
+                for item in &self.model.layers[li..end] {
+                    costs.push(LayerCost {
+                        index: item.index,
+                        ..c.clone()
+                    });
+                    total += c.t_layer;
+                    for &(ti, delta) in cap_adds {
+                        stage_cap[ti] += delta;
+                    }
                 }
+                li = end;
             }
             idx += n as usize;
             total += norms.stage(s == 0, s == last_stage);
@@ -2269,7 +2380,7 @@ mod tests {
             let direct = cm.step(&plan, &state, false).expect("direct");
             let check = |map: &UniformEmaxCache| {
                 let replay = cm
-                    .step_with_cache(&plan, &state, false, Some(map))
+                    .step_with_layers(&plan, &state, false, Some(map), None)
                     .expect("replay");
                 assert_eq!(
                     replay.layers[index].t_read.to_bits(),
@@ -2483,5 +2594,40 @@ mod tests {
         let tier = cm.mv.first_tier();
         assert_eq!(res.capacity_used[tier].to_bits(), main_order.to_bits());
         assert_ne!(res.capacity_used[tier].to_bits(), grouped_order.to_bits());
+    }
+}
+
+#[cfg(test)]
+mod moment_tests {
+    use super::{Distributions, expected_max_normal, expected_max_normal_from_groups};
+
+    #[test]
+    fn ordered_device_moments_replay_the_exact_integral() {
+        let results = Distributions::default();
+        for means in [
+            [0.0, 3.0, 1.0],
+            [-0.0, 3.0, 1.0],
+            [1.0, 3.0, 0.0],
+            [0.0, 3.0, 1.0],
+        ] {
+            for var in [[2.0, 1.0, 0.0], [2.0, 1.0, 0.1]] {
+                let expected = expected_max_normal(&means, &var);
+                for _ in 0..2 {
+                    assert_eq!(results.maximum(&means, &var).to_bits(), expected.to_bits());
+                }
+            }
+        }
+        for groups in [
+            [(0., 2., 1), (3., 1., 1), (1., 0., 1)],
+            [(0., 2., 1), (3., 1., 2), (1., 0., 1)],
+        ] {
+            assert_eq!(
+                results.grouped(&groups).to_bits(),
+                expected_max_normal_from_groups(&groups).to_bits()
+            );
+        }
+        let table = results.0.lock().unwrap();
+        assert_eq!(table.terms, 24);
+        assert_eq!(table.values.len(), 8);
     }
 }

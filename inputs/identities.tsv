@@ -1,0 +1,6 @@
+names1	llama-3.1-8b	h100x8-nvlink	32	4096	hal
+names2	llama-3.1-8b	h100x8-nvlink	8	512	engine
+names3	llama-3.1-8b	corsair-4card	2	768	hal
+names4	qwen3.5-4b	corsair-2card-bridged	8	4096	engine
+names5	gemma-3-1b	sn40l-8	8	1024	hal
+names6	gemma-3-1b	a100x8-nvlink	1	513	engine

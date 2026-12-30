@@ -1,0 +1,166 @@
+{
+  "bad_assignment_line": 6594,
+  "base": "0d25d9ac15bdf9db52da1e88982cf9ee7001f7ff",
+  "binding_sha256": {
+    "after": "4b645fa4e13cb8b9b5ae130e4f55c51350ed267959799b43a444a599dff2fc69",
+    "before": "5688279f50e668a16d221e2623ebe97f8d8afd620b992d2d5b63fab5092451f4",
+    "pr473": "3922571fd5a19b1deea415dba369b41ff3ff94e53ad69ce1049b9107462c387c"
+  },
+  "builds": {
+    "after": {
+      "audit": "3970cd1e21db78c3d4ab80cb4c3252af77c0a78f8a1571333cc24718eaeb8b58",
+      "core": "f224d186cba17c1b614cee35d482e5f85d924e976fa853d015bbb9bfe6c5f8d6",
+      "cuts": "4720df7d8f0a9143523a23fb0b9ee412aba5d0d78146f9d46c9e46a1449bbeaf",
+      "discrete": "0b7b704401ba44ae42895d6f9c26645e5466e07141fee2b6ba47f5abac4a64b1",
+      "history": "d4b2d188c2e18efd4cdba9714d34719c2ba2687a78e4deba8189639f4432c74d",
+      "identities": "7db6c9eaca685e5d14dab32f86c9ab27e7ccf5c5632dff102b887fac6c475ba2",
+      "search": "1fba23f6cf21b6da2bbf160e5014cbda09b0f3793dc79e1160315579c19c2a82",
+      "session": "c7e2ec65e3721a800becf27e1fe7574eab0510ab508ca0676d7531a052cbf78e",
+      "step": "662e9a76815eb1766d62a212008ed28200cd2b45fa8ae2a63cb3b8a7a99de01f"
+    },
+    "before": {
+      "audit": "28543657f898742f3c753e2f4fbf78d223c243a0c76941fab3c1c88d5875674d",
+      "core": "13f3ba4ae4b9b050f6b787ad2c07ab276dd94541d5fa4b5acfe1296af34f9dec",
+      "cuts": "cda4360dc9ed658c6421c67bca9558a3c4601f9b30aab8dcb2ea5f4a39f7e5a7",
+      "discrete": "8e87e6f2d4e6f41146323694491c72f399656543cdc2bb56cef1f5d5d3d95329",
+      "history": "4f12fcbb55f8570940e661b37e69920c72db1d26ac65eaf0c2423149e3b5ee3a",
+      "identities": "fac369aaab252eee511ec26d1565e4fecf504b6a714dffb72767e73344df7c21",
+      "search": "9592f73acb0435d4774ced14a7e0a9380eff3ed1b665104ff806e9b2b7b7187c",
+      "session": "49505ee5600cba75c64f5f821c48473746b8934c0ab59af0c93d6d9d798a4f7f",
+      "step": "47c9a2e9b182218ef715306f9cf119c2a8e7c75aa41d65c4a60c73bd493d9a03"
+    }
+  },
+  "cases": {
+    "ahead": {
+      "driver": "audit",
+      "rows": 220
+    },
+    "ahead-sessions": {
+      "driver": "session",
+      "rows": 55
+    },
+    "confirm": {
+      "driver": "audit",
+      "rows": 220
+    },
+    "confirm-sessions": {
+      "driver": "session",
+      "rows": 55
+    },
+    "contract": {
+      "driver": "audit",
+      "rows": 220
+    },
+    "contract-sessions": {
+      "driver": "session",
+      "rows": 55
+    },
+    "cutoffs": {
+      "driver": "cuts",
+      "rows": 1
+    },
+    "deltas": {
+      "driver": "history",
+      "rows": 22
+    },
+    "expanded": {
+      "driver": "audit",
+      "rows": 6083
+    },
+    "frontier": {
+      "driver": "audit",
+      "rows": 220
+    },
+    "frontier-sessions": {
+      "driver": "session",
+      "rows": 55
+    },
+    "hidden": {
+      "driver": "audit",
+      "rows": 220
+    },
+    "hidden-sessions": {
+      "driver": "session",
+      "rows": 55
+    },
+    "identities": {
+      "driver": "identities",
+      "rows": 6
+    },
+    "moments": {
+      "driver": "discrete",
+      "rows": 220
+    },
+    "original": {
+      "driver": "audit",
+      "rows": 11096
+    },
+    "positive": {
+      "driver": "audit",
+      "rows": 352
+    },
+    "reserved-sessions": {
+      "driver": "session",
+      "rows": 55
+    },
+    "sentinel": {
+      "driver": "audit",
+      "rows": 220
+    },
+    "sessions": {
+      "driver": "session",
+      "rows": 55
+    },
+    "shadow": {
+      "driver": "audit",
+      "rows": 220
+    },
+    "transit": {
+      "driver": "audit",
+      "rows": 220
+    },
+    "transit-sessions": {
+      "driver": "session",
+      "rows": 55
+    }
+  },
+  "comparative_binaries": {
+    "search": "5457c7167a26663a7e87e26d46522063a8b1875d055b624212a39284d9cf5a75",
+    "session": "eccc8b4720ffb8d7d0fb88d9c98c41159745f7d560221b3f898b2af91ebb63f3"
+  },
+  "comparative_commit": "653fb1af00743d84dbf0de1510b80a5b66b750d4",
+  "control_replay": {
+    "after_fresh": 18939,
+    "before_fresh": 1100,
+    "before_reused": 17839,
+    "control_checks": [
+      59,
+      89
+    ]
+  },
+  "historical_trees": {
+    "accepted_after": "f340b0bde02cf73fd0a26227e5ad693c795b95a4",
+    "accepted_before": "f43954b8e39051b4686b932fe7c064702ee1864e",
+    "changed_after": "0e22f216ab0385e8aaafba5beaeda0aa53e0192b",
+    "changed_before": "d60042f179faf2aacdf756abfc46836ca6bdb1b7"
+  },
+  "sealed_requests": {
+    "ahead": "750870dfd0252c709bad1906e024f71ba00c6d09e05106971d1fa4f1e4c448ff",
+    "confirm": "9471d490a5d7029d27c1d49612de4c47be109fac5b0e9629484595299d9f4958",
+    "contract": "95fdab47ca18accf1a0dd68b0aaed51fe856dfc8ab07a2ecb80d61a911428568",
+    "frontier": "f7502db4df25a68c42ad84ec35fc919bba80480d9da9ace08917d652a851bf9b",
+    "hidden": "2f11cf1fb9f4ecb82d6b4d3bb7e49696bcd57f552b8af61736d512748054071d",
+    "sentinel": "0488924d334d1de3b11503ddf43e1de3bbd6daa9628181bb23975fed8daa0a3d",
+    "shadow": "d07fcf4daaf1ed391471095646a60849bfd91ea0cfb8727087e63599f07490e2",
+    "transit": "83f8007852d54b1597fa6db2dc4821975f33559baa926274a3e873cbcb657a63"
+  },
+  "sizing_source": {
+    "commit": "c75538c272849d517de4f945d7d54f1b2ff41bc3",
+    "sha256": "24e08e910743ec1419ecfef818e5f90a9f6e884986b476312c1a3874ac3d275a"
+  },
+  "source_diff_sha256": "a29112a4e0b46dc691562d961d0d069015f2ac2cd37fa204782984cfe817d622",
+  "trees": {
+    "after": "7b195dfb8f084a9af6239eac757ff7dd1a62cff4",
+    "before": "71439caf98fe4df4edbad13f6b4bf7bc40d6c0d5"
+  }
+}

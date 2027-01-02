@@ -1541,17 +1541,30 @@ impl<'a> CostModel<'a> {
         self.model.tied && plan.pp == 1 && self.model.holds_embedding && self.model.holds_head
     }
 
+    /// Unlike vocab-parallel token rows, each rank needs all position rows.
+    #[allow(clippy::cast_precision_loss)]
+    pub(super) fn position_bytes(&self, format: NumFormat) -> f64 {
+        self.model.position_params as f64 * fmt_bytes(format)
+    }
+
     /// Per-device input and output tensors. Only the output can have a bias.
     #[allow(clippy::cast_precision_loss)]
     fn vocab_bytes(&self, plan: &Plan, format: NumFormat) -> (f64, f64) {
         let bytes =
             |width| (self.model.vocab * width) as f64 * fmt_bytes(format) / f64::from(plan.tp);
-        (bytes(self.model.hidden), bytes(self.model.head_width))
+        (
+            bytes(self.model.hidden) + self.position_bytes(format),
+            bytes(self.model.head_width),
+        )
     }
 
     fn draft_vocab_bytes(&self, plan: &Plan) -> f64 {
         let (emb, head) = self.vocab_bytes(plan, plan.weight_format);
-        if self.model.tied { head } else { head + emb }
+        if self.model.tied {
+            head + self.position_bytes(plan.weight_format)
+        } else {
+            head + emb
+        }
     }
 
     /// Embedding (plus vision encoder) bytes per device, when this model holds them.
@@ -2472,6 +2485,7 @@ mod tests {
             vocab: 1,
             hidden: 1,
             head_width: 1,
+            position_params: 0,
             tied: true,
             outer_norms: 0,
             holds_embedding: false,

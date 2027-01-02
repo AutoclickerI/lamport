@@ -580,9 +580,10 @@ class CostModel:
             for tier, f in cm._fractions(dplan, "kv", layer.index).items():
                 used[tier] = used.get(tier, 0.0) + kv * f
         if own_head:
-            b = cm.model.vocab_params * fmt_bytes(dplan.weight_format)
+            b = cm.model.vocab_params * fmt_bytes(dplan.weight_format) / dplan.tp
+            b += cm.model.position_params * fmt_bytes(dplan.weight_format)
             for tier, f in cm._fractions(dplan, "lm_head").items():
-                used[tier] = used.get(tier, 0.0) + b / dplan.tp * f
+                used[tier] = used.get(tier, 0.0) + b * f
         return used
 
     # ---- placement ------------------------------------------------------------------------
@@ -1156,6 +1157,7 @@ class CostModel:
         kvb, sb = fmt_bytes(plan.kv_format), fmt_bytes(plan.states_format)
         vocab_bytes = fmt_bytes(vocab_format or plan.weight_format)
         emb = self.model.vocab * self.model.hidden * vocab_bytes / plan.tp
+        emb += self.model.position_params * vocab_bytes
         head = self.model.vocab * self.model.head_width * vocab_bytes / plan.tp
         worst = {t: 0.0 for t in mv.tier_order}
         last = len(layers_by_stage) - 1

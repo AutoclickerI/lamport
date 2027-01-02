@@ -165,13 +165,13 @@ def _ffn_facts(tc: dict[str, Any]) -> tuple[list[int], list[int], int, int]:  # 
 
 
 def _text_config(c: dict[str, Any]) -> dict[str, Any]:
-    """Read BLOOM and GPT-J aliases. Only GPT-J can override the 4h up projection."""
+    """Read BLOOM, GPT-J and GPT-2 aliases. BLOOM fixes the up projection at 4h."""
     t: dict[str, Any] = c.get("text_config", c)
-    if t["model_type"] not in ("bloom", "gptj"):
+    if t["model_type"] not in ("bloom", "gptj", "gpt2"):
         return t
-    gptj = t["model_type"] == "gptj"
-    hidden = t.get("n_embd" if gptj else "n_embed") or t["hidden_size"]
-    inner = t.get("n_inner") if gptj else None
+    gpt = t["model_type"] in ("gptj", "gpt2")
+    hidden = t.get("n_embd" if gpt else "n_embed") or t["hidden_size"]
+    inner = t.get("n_inner") if gpt else None
     return dict(
         t,
         num_hidden_layers=t.get("n_layer") or t["num_hidden_layers"],

@@ -573,6 +573,8 @@ pub struct Inventory {
     pub vocab: u64,
     /// Elements per LM-head row (including any output bias).
     pub head_width: u64,
+    /// Learned absolute position table, replicated per TP rank on the input stage.
+    pub position_params: u64,
     /// Normalization passes outside decoder blocks, excluding bias vectors.
     pub outer_norms: u32,
     /// Tied embeddings.
@@ -952,6 +954,7 @@ impl Inventory {
             Part::Encoder => {
                 return Inventory {
                     vocab: 0,
+                    position_params: 0,
                     tied: false,
                     layers: Vec::new(),
                     mtp_layers: Vec::new(),
@@ -974,6 +977,7 @@ impl Inventory {
         let ffn = part == Part::Ffn;
         Inventory {
             vocab: if ffn { 0 } else { self.vocab },
+            position_params: if ffn { 0 } else { self.position_params },
             outer_norms: if ffn { 0 } else { self.outer_norms },
             tied: self.tied && !ffn,
             layers: self.layers.iter().map(|l| l.part(part)).collect(),
@@ -1002,6 +1006,7 @@ impl Inventory {
             vision: if first { self.vision } else { None },
             draft: if last { self.draft.clone() } else { None },
             holds_embedding: self.holds_embedding && first,
+            position_params: if first { self.position_params } else { 0 },
             holds_head: self.holds_head && last,
             ..self.clone()
         }
@@ -1095,6 +1100,7 @@ impl Inventory {
             hidden: h,
             vocab: u64::from(spec.vocab),
             head_width: spec.head_width(),
+            position_params: u64::from(spec.learned_positions.unwrap_or(0)) * h,
             outer_norms: spec
                 .outer_norm_vectors
                 .map_or(1, |n| n / (1 + u32::from(affine))),

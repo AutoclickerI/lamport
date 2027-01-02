@@ -27,47 +27,42 @@ QWEN3_HYBRID = ("qwen3_next", "qwen3_5_text", "qwen3_5_moe_text")
 KIMI_LINEAR = "kimi_linear"
 """Kimi Linear: a 3:1 hybrid of KDA linear attention and NoPE MLA full attention."""
 
-TIED_BY_DEFAULT = ("bloom", "qwen2", "qwen3", "smollm3", *GEMMA)
+TIED_BY_DEFAULT = ("bloom", "gpt2", "qwen2", "qwen3", "smollm3", *GEMMA)
 
-OUTER_NORM_VECTORS = {"bloom": 4, "gptj": 2}
-"""Affine final norm on GPT-J, plus an affine embedding norm on BLOOM."""
+OUTER_NORM_VECTORS = {"bloom": 4, "gptj": 2, "gpt2": 2}
+"""Affine final norm on GPT-J and GPT-2, plus an affine embedding norm on BLOOM."""
 
 NEMOTRON_H = "nemotron_h"
 """Mamba-2 / GQA / relu² MLP hybrid: one mixer per layer behind one norm, as
 ``hybrid_override_pattern`` spells it (``M`` Mamba-2, ``*`` attention, ``-`` MLP)."""
 
 
-def _legacy_mha_config(c: dict[str, Any]) -> dict[str, Any]:
-    """Resolve BLOOM and GPT-J spellings locally, without modifying the input."""
+def _check_dense_decoder(c: dict[str, Any], arch: str) -> None:
+    """Check bias, attention and position options against the checkpoint family."""
     gptj = c["model_type"] == "gptj"
-    arch = "GPTJForCausalLM" if gptj else "BloomForCausalLM"
-    if c.get("architectures") is not None and c["architectures"] != [arch]:
-        raise ValueError(f"architectures: expected {arch}")
-
-    def dim(key: str, alias: str | None = None) -> int:
-        short = c.get(alias) if alias else None
-        value = c.get(key) if c.get(key) is not None else short
-        if type(value) is not int or not 0 < value < 2**32:
-            raise ValueError(f"{key}: expected a positive u32")
-        if short is not None and (type(short) is not int or short != value):
-            raise ValueError(f"{alias} disagrees with {key}")
-        return value
-
-    out = dict(
-        c,
-        hidden_size=dim("hidden_size", "n_embd" if gptj else "n_embed"),
-        num_attention_heads=dim("num_attention_heads", "n_head"),
-        num_hidden_layers=dim("num_hidden_layers", "n_layer"),
-        vocab_size=dim("vocab_size"),
+    flags = dict(
+        mlp_bias=True,
+        attention_bias=not gptj,
+        qkv_bias=not gptj,
+        use_qk_norm=False,
+        use_sliding_window=False,
     )
-    h, heads = out["hidden_size"], out["num_attention_heads"]
-    width = dim("intermediate_size", "n_inner") if gptj and c.get("n_inner") is not None else 4 * h
-    if h % heads or width >= 2**32:
-        raise ValueError(f"invalid {arch} head or MLP width")
-    if gptj and c.get("rotary_dim") is not None:
-        rotary = dim("rotary_dim")
-        if rotary % 2 or rotary > h // heads:
-            raise ValueError("rotary_dim must be even and fit in one head")
+    if gptj:
+        flags.update(
+            tie_word_embeddings=False, lm_head_bias=True, rotary=True, attn_output_gate=False
+        )
+    if c["model_type"] == "gpt2":
+        flags.update(
+            lm_head_bias=False,
+            rotary=False,
+            attn_output_gate=False,
+            add_cross_attention=False,
+            scale_attn_by_inverse_layer_idx=False,
+            reorder_and_upcast_attn=False,
+        )
+    for key, expected in flags.items():
+        if c.get(key) is not None and c[key] is not expected:
+            raise ValueError(f"{key}: expected {expected} for {arch}")
     for key in (
         "text_config",
         "vision_config",
@@ -82,6 +77,52 @@ def _legacy_mha_config(c: dict[str, Any]) -> dict[str, Any]:
     ):
         if c.get(key) is not None:
             raise ValueError(f"{key}: unsupported for {arch}")
+
+
+def _legacy_mha_config(c: dict[str, Any]) -> dict[str, Any]:
+    """Resolve BLOOM, GPT-J and GPT-2 spellings locally, without modifying the input."""
+    gptj = c["model_type"] == "gptj"
+    gpt2 = c["model_type"] == "gpt2"
+    arch = {"gpt2": "GPT2LMHeadModel", "gptj": "GPTJForCausalLM", "bloom": "BloomForCausalLM"}[
+        c["model_type"]
+    ]
+    if c.get("architectures") is not None and c["architectures"] != [arch]:
+        raise ValueError(f"architectures: expected {arch}")
+
+    def dim(key: str, alias: str | None = None) -> int:
+        short = c.get(alias) if alias else None
+        value = c.get(key) if c.get(key) is not None else short
+        if type(value) is not int or not 0 < value < 2**32:
+            raise ValueError(f"{key}: expected a positive u32")
+        if short is not None and (type(short) is not int or short != value):
+            raise ValueError(f"{alias} disagrees with {key}")
+        return value
+
+    out = dict(
+        c,
+        hidden_size=dim("hidden_size", "n_embd" if gptj or gpt2 else "n_embed"),
+        num_attention_heads=dim("num_attention_heads", "n_head"),
+        num_hidden_layers=dim("num_hidden_layers", "n_layer"),
+        vocab_size=dim("vocab_size"),
+    )
+    h, heads = out["hidden_size"], out["num_attention_heads"]
+    width = (
+        dim("intermediate_size", "n_inner")
+        if (gptj or gpt2) and c.get("n_inner") is not None
+        else 4 * h
+    )
+    if h % heads or width >= 2**32:
+        raise ValueError(f"invalid {arch} head or MLP width")
+    if gpt2:
+        out["n_positions"] = dim("max_position_embeddings", "n_positions")
+        if c.get("n_ctx") is not None and dim("n_ctx") != out["n_positions"]:
+            raise ValueError("n_ctx disagrees with n_positions")
+        if c.get("rotary_dim") is not None:
+            raise ValueError("GPT-2 uses learned positions")
+    if gptj and c.get("rotary_dim") is not None:
+        rotary = dim("rotary_dim")
+        if rotary % 2 or rotary > h // heads:
+            raise ValueError("rotary_dim must be even and fit in one head")
     dimensions = {
         "num_key_value_heads": heads,
         "head_dim": h // heads,
@@ -91,20 +132,7 @@ def _legacy_mha_config(c: dict[str, Any]) -> dict[str, Any]:
     for key, size in dimensions.items():
         if c.get(key) is not None and (type(c[key]) is not int or c[key] != size):
             raise ValueError(f"{key}: expected {size} for {arch}")
-    flags = dict(
-        mlp_bias=True,
-        attention_bias=not gptj,
-        qkv_bias=not gptj,
-        use_qk_norm=False,
-        use_sliding_window=False,
-    )
-    if gptj:
-        flags.update(
-            tie_word_embeddings=False, lm_head_bias=True, rotary=True, attn_output_gate=False
-        )
-    for key, expected in flags.items():
-        if c.get(key) is not None and c[key] is not expected:
-            raise ValueError(f"{key}: expected {expected} for {arch}")
+    _check_dense_decoder(c, arch)
     tied = c.get("tie_word_embeddings")
     if tied is not None and type(tied) is not bool:
         raise ValueError("tie_word_embeddings must be a boolean")
@@ -236,7 +264,7 @@ def dense_intermediate(c: dict[str, Any], mt: str) -> int:
 
 def text_config(c: dict[str, Any]) -> dict[str, Any]:
     """Extract the language config and normalise family-specific dimensions."""
-    if c.get("model_type") in ("bloom", "gptj"):
+    if c.get("model_type") in ("bloom", "gptj", "gpt2"):
         return _legacy_mha_config(c)
     if c.get("model_type") == "qwen":
         return _qwen_config(c)
@@ -563,7 +591,9 @@ def _ffn(c: dict[str, Any], mt: str, moe: bool) -> tuple[Counter[str], int]:
     p: Counter[str] = Counter()
     if not moe:
         i = dense_intermediate(c, mt)
-        mats = 2 if mt in (NEMOTRON_H, "bloom", "gptj") else 3  # relu² and GELU have no gate
+        mats = (
+            2 if mt in (NEMOTRON_H, "bloom", "gptj", "gpt2") else 3
+        )  # relu² and GELU have no gate
         p["mlp"] += mats * h * i
         if c.get("mlp_bias"):
             p["mlp"] += (mats - 1) * i + h
@@ -701,6 +731,8 @@ def summary(c: dict[str, Any]) -> dict[str, Any]:
     tied = c.get("tie_word_embeddings", mt in TIED_BY_DEFAULT)
     outer = OUTER_NORM_VECTORS.get(mt, 1)
     total: Counter[str] = Counter({"embedding": v * h, "norm": outer * h})
+    if mt == "gpt2":
+        total["embedding"] += c["n_positions"] * h
     head = v * (h + int(mt == "gptj"))
     if not tied:
         total["lm_head"] += head
@@ -727,7 +759,7 @@ def summary(c: dict[str, Any]) -> dict[str, Any]:
         linear = is_linear(c, mt, i)
         ap, kvl, amm = _attention(layer_config(c, mt, i), mt, linear)
         fp, fa = _ffn(c, mt, _is_moe(c, mt, i))
-        total += ap + fp + Counter({"norm": (4 if mt in (*GEMMA, "bloom") else 2) * h})
+        total += ap + fp + Counter({"norm": (4 if mt in (*GEMMA, "bloom", "gpt2") else 2) * h})
         active += amm + fa
         kv += kvl
         if linear:

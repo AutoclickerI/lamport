@@ -6,7 +6,7 @@
 //! | Adapter | `model_type` |
 //! |---|---|
 //! | dense GQA | `granite`, `llama`, `mistral`, `olmo2`, `phi3`, `qwen` (MHA), `qwen2`, `qwen3`, `smollm3` |
-//! | MHA + affine LayerNorm + dense GELU | `bloom`, `gptj` |
+//! | MHA + affine LayerNorm + dense GELU | `bloom`, `gptj`, `gpt2` |
 //! | dense GQA + sandwich norms + sliding windows | `gemma2`, `gemma3_text`, `gemma3` (its `text_config`) |
 //! | as Gemma 3, wider global layers, optional parallel MoE | `gemma4`, `gemma4_unified` (their `text_config`), `gemma4_text`, `gemma4_unified_text` |
 //! | MoE | `qwen2_moe`, `qwen3_moe`, `mixtral` |
@@ -60,7 +60,7 @@ pub enum SpecError {
     },
 }
 
-const SUPPORTED: &str = "llama, mistral, granite, bloom, gptj, olmo2, phi3, qwen, qwen2, qwen3, gemma2, gemma3, gemma3_text, gemma4, gemma4_unified, gemma4_text, gemma4_unified_text, qwen2_moe, qwen3_moe, mixtral, llama4, llama4_text, qwen3_next, qwen3_5, qwen3_5_text, qwen3_5_moe, qwen3_5_moe_text, gpt_oss, glm4_moe, glm4_moe_lite, deepseek_v2, deepseek_v3, deepseek_v32, kimi_k2, kimi_linear, nemotron_h, deepseek_v4, minimax_m2";
+const SUPPORTED: &str = "llama, mistral, granite, bloom, gptj, gpt2, olmo2, phi3, qwen, qwen2, qwen3, gemma2, gemma3, gemma3_text, gemma4, gemma4_unified, gemma4_text, gemma4_unified_text, qwen2_moe, qwen3_moe, mixtral, llama4, llama4_text, qwen3_next, qwen3_5, qwen3_5_text, qwen3_5_moe, qwen3_5_moe_text, gpt_oss, glm4_moe, glm4_moe_lite, deepseek_v2, deepseek_v3, deepseek_v32, kimi_k2, kimi_linear, nemotron_h, deepseek_v4, minimax_m2";
 
 /// The subset of HF config fields the adapters read.
 #[derive(Debug, Default, Deserialize)]
@@ -68,6 +68,8 @@ const SUPPORTED: &str = "llama, mistral, granite, bloom, gptj, olmo2, phi3, qwen
 #[allow(missing_docs)]
 pub(crate) struct HfConfig {
     pub(crate) model_type: Option<String>,
+    #[serde(skip)]
+    learned_positions: Option<u32>,
     pub(crate) hidden_size: Option<u32>,
     pub(crate) vocab_size: Option<u32>,
     pub(crate) num_hidden_layers: Option<u32>,
@@ -659,71 +661,59 @@ fn original_qwen(c: &mut HfConfig, text: &str) -> Result<(), SpecError> {
     Ok(())
 }
 
-/// BLOOM and GPT-J mix legacy and Transformers names. These aliases apply
-/// only to their own family (notably n_embed vs n_embd).
-fn legacy_mha_config(c: &mut HfConfig, text: &str) -> Result<(), SpecError> {
-    let raw: serde_json::Value =
-        serde_json::from_str(text).map_err(|e| SpecError::Parse(e.to_string()))?;
-    let invalid = |field, message: &str| SpecError::Field {
+fn invalid_mha(field: &'static str, message: &str) -> SpecError {
+    SpecError::Field {
         field,
         message: message.into(),
-    };
-    let alias = |field, long: Option<u32>, short: &'static str| {
-        if raw[short].is_null() {
-            return req(long, field);
-        }
-        let n = raw[short].as_u64().and_then(|v| u32::try_from(v).ok());
-        let value = req(n, short)?;
-        if long.is_some_and(|v| v != value) {
-            return Err(invalid(field, &format!("disagrees with {short}")));
-        }
-        Ok(value)
-    };
-    let gptj = c.model_type.as_deref() == Some("gptj");
-    let (hidden, arch) = if gptj {
-        ("n_embd", "GPTJForCausalLM")
-    } else {
-        ("n_embed", "BloomForCausalLM")
-    };
-    let h = alias("hidden_size", c.hidden_size, hidden)?;
-    let q = alias("num_attention_heads", c.num_attention_heads, "n_head")?;
-    let n = alias("num_hidden_layers", c.num_hidden_layers, "n_layer")?;
-    if !h.is_multiple_of(q) {
-        return Err(invalid(
-            "hidden_size",
-            "must divide evenly across attention heads",
+    }
+}
+
+/// Validate the base causal decoder and its learned absolute position table.
+fn gpt2_positions(raw: &serde_json::Value) -> Result<u32, SpecError> {
+    // A position table is a learned tensor. Its size cannot be inferred from the prompt.
+    if raw["n_positions"].is_null() && raw["max_position_embeddings"].is_null() {
+        return Err(invalid_mha(
+            "n_positions",
+            "unsupported model_type variant: GPT-2 requires a position table",
         ));
     }
-    let width = if gptj && !raw["n_inner"].is_null() {
-        alias("intermediate_size", c.intermediate_size, "n_inner")?
-    } else {
-        h.checked_mul(4)
-            .ok_or_else(|| invalid("hidden_size", "4h overflows"))?
-    };
-    if !raw["architectures"].is_null() && raw["architectures"] != serde_json::json!([arch]) {
-        return Err(invalid("architectures", &format!("expected {arch}")));
-    }
-    if gptj {
-        if !raw["rotary_dim"].is_null() {
-            let dim = alias("rotary_dim", None, "rotary_dim")?;
-            if !dim.is_multiple_of(2) || dim > h / q {
-                return Err(invalid(
-                    "rotary_dim",
-                    "expected an even width within each head",
-                ));
+    let mut rows = None;
+    for key in ["n_positions", "max_position_embeddings", "n_ctx"] {
+        if !raw[key].is_null() {
+            let count = req(raw[key].as_u64().and_then(|v| u32::try_from(v).ok()), key)?;
+            if rows.is_some_and(|r| r != count) {
+                return Err(invalid_mha(key, "inconsistent position dimensions"));
             }
-        }
-        for (field, expected) in [
-            ("tie_word_embeddings", false),
-            ("lm_head_bias", true),
-            ("rotary", true),
-            ("attn_output_gate", false),
-        ] {
-            if !raw[field].is_null() && raw[field].as_bool() != Some(expected) {
-                return Err(invalid(field, &format!("expected {expected} for GPT-J")));
-            }
+            rows = Some(count);
         }
     }
+    for key in [
+        "add_cross_attention",
+        "scale_attn_by_inverse_layer_idx",
+        "reorder_and_upcast_attn",
+        "lm_head_bias",
+        "rotary",
+        "attn_output_gate",
+    ] {
+        if !raw[key].is_null() && raw[key].as_bool() != Some(false) {
+            return Err(invalid_mha(key, "unsupported for GPT-2"));
+        }
+    }
+    if !raw["rotary_dim"].is_null() {
+        return Err(invalid_mha("rotary_dim", "GPT-2 uses learned positions"));
+    }
+    req(rows, "n_positions")
+}
+
+/// Reject layouts that require more than full MHA and two GELU projections.
+fn check_mha_layout(
+    raw: &serde_json::Value,
+    arch: &str,
+    h: u32,
+    q: u32,
+    width: u32,
+    gptj: bool,
+) -> Result<(), SpecError> {
     for (field, value) in [
         ("num_key_value_heads", serde_json::json!(q)),
         ("head_dim", serde_json::json!(h / q)),
@@ -736,7 +726,7 @@ fn legacy_mha_config(c: &mut HfConfig, text: &str) -> Result<(), SpecError> {
         ("use_sliding_window", serde_json::Value::Bool(false)),
     ] {
         if !raw[field].is_null() && raw[field] != value {
-            return Err(invalid(field, &format!("expected {value} for {arch}")));
+            return Err(invalid_mha(field, &format!("expected {value} for {arch}")));
         }
     }
     for field in [
@@ -752,9 +742,81 @@ fn legacy_mha_config(c: &mut HfConfig, text: &str) -> Result<(), SpecError> {
         "num_nextn_predict_layers",
     ] {
         if !raw[field].is_null() {
-            return Err(invalid(field, "unsupported for this decoder"));
+            return Err(invalid_mha(field, "unsupported for this decoder"));
         }
     }
+    Ok(())
+}
+
+/// BLOOM, GPT-J and GPT-2 mix legacy and Transformers names. These aliases apply
+/// only to their own family (notably n_embed vs n_embd).
+fn legacy_mha_config(c: &mut HfConfig, text: &str) -> Result<(), SpecError> {
+    let raw: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| SpecError::Parse(e.to_string()))?;
+    let alias = |field, long: Option<u32>, short: &'static str| {
+        if raw[short].is_null() {
+            return req(long, field);
+        }
+        let n = raw[short].as_u64().and_then(|v| u32::try_from(v).ok());
+        let value = req(n, short)?;
+        if long.is_some_and(|v| v != value) {
+            return Err(invalid_mha(field, &format!("disagrees with {short}")));
+        }
+        Ok(value)
+    };
+    let gptj = c.model_type.as_deref() == Some("gptj");
+    let gpt2 = c.model_type.as_deref() == Some("gpt2");
+    let (hidden, arch) = if gpt2 {
+        c.learned_positions = Some(gpt2_positions(&raw)?);
+        ("n_embd", "GPT2LMHeadModel")
+    } else if gptj {
+        ("n_embd", "GPTJForCausalLM")
+    } else {
+        ("n_embed", "BloomForCausalLM")
+    };
+    let h = alias("hidden_size", c.hidden_size, hidden)?;
+    let q = alias("num_attention_heads", c.num_attention_heads, "n_head")?;
+    let n = alias("num_hidden_layers", c.num_hidden_layers, "n_layer")?;
+    if !h.is_multiple_of(q) {
+        return Err(invalid_mha(
+            "hidden_size",
+            "must divide evenly across attention heads",
+        ));
+    }
+    let width = if (gptj || gpt2) && !raw["n_inner"].is_null() {
+        alias("intermediate_size", c.intermediate_size, "n_inner")?
+    } else {
+        h.checked_mul(4)
+            .ok_or_else(|| invalid_mha("hidden_size", "4h overflows"))?
+    };
+    if !raw["architectures"].is_null() && raw["architectures"] != serde_json::json!([arch]) {
+        return Err(invalid_mha("architectures", &format!("expected {arch}")));
+    }
+    if gptj {
+        if !raw["rotary_dim"].is_null() {
+            let dim = alias("rotary_dim", None, "rotary_dim")?;
+            if !dim.is_multiple_of(2) || dim > h / q {
+                return Err(invalid_mha(
+                    "rotary_dim",
+                    "expected an even width within each head",
+                ));
+            }
+        }
+        for (field, expected) in [
+            ("tie_word_embeddings", false),
+            ("lm_head_bias", true),
+            ("rotary", true),
+            ("attn_output_gate", false),
+        ] {
+            if !raw[field].is_null() && raw[field].as_bool() != Some(expected) {
+                return Err(invalid_mha(
+                    field,
+                    &format!("expected {expected} for GPT-J"),
+                ));
+            }
+        }
+    }
+    check_mha_layout(&raw, arch, h, q, width, gptj)?;
     c.hidden_size = Some(h);
     c.num_attention_heads = Some(q);
     c.num_hidden_layers = Some(n);
@@ -856,13 +918,12 @@ fn phi3_config(text: &str) -> Result<(), SpecError> {
 fn outer_norm_vectors(mt: &str) -> Option<u32> {
     match mt {
         "bloom" => Some(4),
-        "gptj" => Some(2),
+        "gptj" | "gpt2" => Some(2),
         _ => None,
     }
 }
 
-/// Full MHA without a position table (BLOOM ALiBi or GPT-J partial RoPE).
-/// Both have two biased MLP projections. GPT-J shares one pre-norm between
+/// Full MHA with two biased MLP projections. GPT-J shares one pre-norm between
 /// the parallel branches and has no attention projection biases.
 fn legacy_mha(c: &HfConfig, mt: &str, k: &Common) -> Result<(Vec<LayerGroup>, bool), SpecError> {
     let gptj = mt == "gptj";
@@ -1880,11 +1941,23 @@ fn parse_config(text: &str) -> Result<HfConfig, SpecError> {
         serde_json::from_str(text).map_err(|e| SpecError::Parse(e.to_string()))?;
     match c.model_type.as_deref() {
         Some("qwen") => original_qwen(&mut c, text)?,
-        Some("bloom" | "gptj") => legacy_mha_config(&mut c, text)?,
+        Some("bloom" | "gptj" | "gpt2") => legacy_mha_config(&mut c, text)?,
         Some("phi3") => phi3_config(text)?,
         _ => {}
     }
     Ok(c)
+}
+
+impl HfConfig {
+    /// A nested decoder can override the checkpoint's embedding policy.
+    fn into_text_config(self) -> Result<Self, SpecError> {
+        let mut text = *self.text_config.ok_or(SpecError::Field {
+            field: "text_config",
+            message: "missing".into(),
+        })?;
+        text.tie_word_embeddings = text.tie_word_embeddings.or(self.tie_word_embeddings);
+        Ok(text)
+    }
 }
 
 impl ModelSpec {
@@ -1901,42 +1974,24 @@ impl ModelSpec {
         // modelled; the vision encoder's weights are not counted (see `models/README.md`).
         let mt = match model_type.as_str() {
             "llama4" => {
-                let outer_tied = c.tie_word_embeddings;
-                let mut text = *c.text_config.take().ok_or(SpecError::Field {
-                    field: "text_config",
-                    message: "missing".into(),
-                })?;
-                text.tie_word_embeddings = text.tie_word_embeddings.or(outer_tied);
-                c = text;
+                c = c.into_text_config()?;
                 "llama4"
             }
             "llama4_text" => "llama4",
             // Gemma 3 4B and larger are multimodal: likewise only `text_config` is modelled.
             "gemma3" => {
-                let outer_tied = c.tie_word_embeddings;
                 let v = c.vision_config.take().ok_or(SpecError::Field {
                     field: "vision_config",
                     message: "missing".into(),
                 })?;
                 vision = Some(gemma3_vision(&v, c.mm_tokens_per_image)?);
-                let mut text = *c.text_config.take().ok_or(SpecError::Field {
-                    field: "text_config",
-                    message: "missing".into(),
-                })?;
-                text.tie_word_embeddings = text.tie_word_embeddings.or(outer_tied);
-                c = text;
+                c = c.into_text_config()?;
                 "gemma3_text"
             }
             // Qwen3.5 checkpoints are multimodal (`qwen3_5`, `qwen3_5_moe`): only `text_config`
             // is modelled; their dynamic-resolution ViT is not counted (see `models/README.md`).
             "qwen3_5" | "qwen3_5_moe" => {
-                let outer_tied = c.tie_word_embeddings;
-                let mut text = *c.text_config.take().ok_or(SpecError::Field {
-                    field: "text_config",
-                    message: "missing".into(),
-                })?;
-                text.tie_word_embeddings = text.tie_word_embeddings.or(outer_tied);
-                c = text;
+                c = c.into_text_config()?;
                 if model_type == "qwen3_5" {
                     "qwen3_5_text"
                 } else {
@@ -1947,13 +2002,7 @@ impl ModelSpec {
             // modelled; the vision and audio towers or embedders are not counted
             // (`models/README.md`).
             "gemma4" | "gemma4_unified" => {
-                let outer_tied = c.tie_word_embeddings;
-                let mut text = *c.text_config.take().ok_or(SpecError::Field {
-                    field: "text_config",
-                    message: "missing".into(),
-                })?;
-                text.tie_word_embeddings = text.tie_word_embeddings.or(outer_tied);
-                c = text;
+                c = c.into_text_config()?;
                 "gemma4_text"
             }
             "gemma4_unified_text" => "gemma4_text",
@@ -1962,7 +2011,7 @@ impl ModelSpec {
         let adapter: Adapter = match mt {
             "llama" | "mistral" | "granite" | "olmo2" | "phi3" | "qwen" | "qwen2" | "qwen3"
             | "smollm3" => dense_gqa,
-            "bloom" | "gptj" => legacy_mha,
+            "bloom" | "gptj" | "gpt2" => legacy_mha,
             "qwen2_moe" | "qwen3_moe" | "mixtral" => moe_gqa,
             "gemma2" | "gemma3_text" => gemma,
             "gemma4_text" => gemma4,
@@ -1988,6 +2037,7 @@ impl ModelSpec {
             vocab,
             tied_embeddings: c.tie_word_embeddings.unwrap_or(tied_default),
             lm_head_bias: mt == "gptj",
+            learned_positions: c.learned_positions,
             outer_norm_vectors: outer_norm_vectors(mt),
             groups,
             vision,

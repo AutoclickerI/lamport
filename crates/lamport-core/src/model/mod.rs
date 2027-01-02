@@ -392,6 +392,9 @@ pub struct ModelSpec {
     pub hidden: u32,
     /// Vocabulary size.
     pub vocab: u32,
+    /// Rows in the learned absolute position table, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learned_positions: Option<u32>,
     /// Input embedding and LM head share one matrix.
     pub tied_embeddings: bool,
     /// One extra learned scalar per output row, sharded with the LM head.
@@ -1040,7 +1043,11 @@ impl ModelSpec {
         let h = u64::from(self.hidden);
         let v = u64::from(self.vocab);
         let mut c = ParamCounts::new();
-        add(&mut c, TensorClass::Embedding, v * h);
+        add(
+            &mut c,
+            TensorClass::Embedding,
+            (v + u64::from(self.learned_positions.unwrap_or(0))) * h,
+        );
         if !self.tied_embeddings {
             add(&mut c, TensorClass::LmHead, v * self.head_width());
         }

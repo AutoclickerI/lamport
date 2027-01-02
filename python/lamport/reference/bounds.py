@@ -96,7 +96,7 @@ def totals(model: ModelLayers) -> ModelTotals:
     """Totals over the main model (MTP layers excluded). O(layers)."""
     outer = model.hidden * model.outer_norm_vectors
     head = model.vocab * model.head_width
-    weights = model.vocab_params + outer
+    weights = model.vocab_params + model.position_params + outer
     dense = head + outer  # LM head is read every step; the embedding is a lookup
     kv = active = attn = ssm = conv = sflops = 0
     moe: list[tuple[int, int, int]] = []

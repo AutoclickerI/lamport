@@ -162,6 +162,9 @@ class _Milp:
         wb = fmt_bytes(plan.weight_format)
         self.head_bytes = cm.model.vocab * cm.model.head_width * wb / plan.tp
         self.emb_bytes = cm.model.vocab * cm.model.hidden * wb / plan.tp + cm.vision_bytes(plan)
+        positions = cm.model.position_params * wb
+        self.emb_bytes += positions
+        self.head_stored = self.head_bytes + (positions if cm.model.tied and plan.pp == 1 else 0)
 
     @staticmethod
     def _drafter_terms(cm: CostModel, plan: Plan, state: State) -> tuple[LayerTerms, bool] | None:
@@ -190,6 +193,7 @@ class _Milp:
             peak = dcm._dense_peak(dplan) * float(dcm.mv.compute["efficiency"]["decode"])
             read["weights"] += bytes_
             stored["weights"] += dcm.model.vocab_params * fmt_bytes(dplan.weight_format) / dplan.tp
+            stored["weights"] += dcm.model.position_params * fmt_bytes(dplan.weight_format)
             t_comp += flops / peak
         return LayerTerms(read, stored, t_comp, t_const), own_head
 
@@ -369,7 +373,7 @@ class _Milp:
                         for c, cls in enumerate(CLASSES):
                             row[self.x(li, c, t)] = lt.stored[cls] / limit
                 if s == last:
-                    row[self.h0 + t] = self.head_bytes / limit
+                    row[self.h0 + t] = self.head_stored / limit
                 if s == 0 and not tied_shared:
                     row[self.e0 + t] = self.emb_bytes / limit
                 if s == last and self.drafter is not None:

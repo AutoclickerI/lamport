@@ -475,6 +475,8 @@ pub(crate) struct PlacementContext<'c, 'a> {
     type_terms: Vec<LayerTerms>,
     pub(super) norms: OuterNorms,
     head_bytes: f64,
+    // The shared tier must hold the position table, but never project it.
+    head_stored: f64,
     emb_bytes: f64,
     head_comp: f64,
     max_tokens: f64,
@@ -596,6 +598,11 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
             type_terms,
             norms: cm.outer_norms(plan, padded_state, &load),
             head_bytes,
+            head_stored: if tied_shared {
+                head_bytes + cm.position_bytes(plan.weight_format)
+            } else {
+                head_bytes
+            },
             emb_bytes,
             head_comp,
             max_tokens,
@@ -618,7 +625,7 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
             kv_bytes += lt.stored[2];
         }
         if has_head {
-            w_bytes += self.head_bytes;
+            w_bytes += self.head_stored;
         }
         if has_emb && !self.tied_shared {
             w_bytes += self.emb_bytes;
@@ -726,7 +733,7 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
                 kv_stored = add_down(kv_stored, lt.stored[2]);
             }
             if has_head {
-                w_stored = add_down(w_stored, self.head_bytes);
+                w_stored = add_down(w_stored, self.head_stored);
             }
             if has_emb && !self.tied_shared {
                 w_stored = add_down(w_stored, self.emb_bytes);
@@ -745,6 +752,9 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
                 }
                 if has_head && self.head_bytes > 0.0 {
                     items.push((1.0, self.head_bytes));
+                    if self.head_stored > self.head_bytes {
+                        items.push((0.0, self.head_stored - self.head_bytes));
+                    }
                 }
                 if has_emb && !self.tied_shared && self.emb_bytes > 0.0 {
                     items.push((0.0, self.emb_bytes));
@@ -930,7 +940,7 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
                 }
             }
             if key.has_head {
-                let h_coef = self.head_bytes / limit;
+                let h_coef = self.head_stored / limit;
                 rec_row.push(entry(xh[t], h_coef));
             }
             if key.has_emb && !self.tied_shared {
@@ -1060,7 +1070,7 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
         let Some(hf) = head else {
             return self.largest_weight_tier_fraction();
         };
-        if self.emb_bytes <= self.head_bytes + 1.0 {
+        if self.emb_bytes <= self.head_stored + 1.0 {
             return Some(hf.clone());
         }
         let mut used = vec![0.0; self.tiers.len()];
@@ -1362,7 +1372,7 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
                     let c = pb.add_column(0.0, 0.0..=self.weight_hi[t]);
                     pb.set_canon(c, self.canonical_weight(self.head_bytes, 0, t, 0));
                     xh_cols.push(c);
-                    cap_rows[t].push((c, self.head_bytes / self.tier_limits[t]));
+                    cap_rows[t].push((c, self.head_stored / self.tier_limits[t]));
                     col_count += 1;
                 }
                 let zh = pb.add_column(1.0, 0.0..);
@@ -1855,7 +1865,7 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
                 }
             }
             if has_head {
-                row.push((xh[t], self.head_bytes / limit));
+                row.push((xh[t], self.head_stored / limit));
             }
             if need_xe_vars {
                 row.push((xe[t], self.emb_bytes / limit));
@@ -2234,7 +2244,7 @@ impl<'c, 'a> PlacementContext<'c, 'a> {
         for (t, cap_row) in cap.iter_mut().enumerate() {
             let limit = self.tier_limits[t];
             if has_head {
-                cap_row.push((xh[t], self.head_bytes / limit));
+                cap_row.push((xh[t], self.head_stored / limit));
             }
             if need_xe {
                 cap_row.push((xe[t], self.emb_bytes / limit));
@@ -4005,7 +4015,7 @@ mod tests {
                     }
                 }
                 if s == last {
-                    row.push((xh[t], ctx.head_bytes / limit));
+                    row.push((xh[t], ctx.head_stored / limit));
                 }
                 if s == 0 && !ctx.tied_shared {
                     row.push((xe[t], ctx.emb_bytes / limit));
@@ -4261,7 +4271,7 @@ mod tests {
                     }
                 }
                 if s == last {
-                    row.push((xh[t], ctx.head_bytes / limit));
+                    row.push((xh[t], ctx.head_stored / limit));
                 }
                 if s == 0 && !ctx.tied_shared {
                     row.push((xe[t], ctx.emb_bytes / limit));

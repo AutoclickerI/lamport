@@ -128,7 +128,7 @@ class _Ctx:
         m = self.m
         if head is None:
             return self.largest_weight_tier()
-        if m.emb_bytes <= m.head_bytes + 1.0:
+        if m.emb_bytes <= m.head_stored + 1.0:
             return dict(head)
         used = [0.0] * self.nt
         for tid, lf in zip(types, layers, strict=True):
@@ -159,7 +159,7 @@ class _Ctx:
             row = dict(cap[t])
             lim = self.limits[t]
             if xh:
-                row[xh[t]] = m.head_bytes / lim
+                row[xh[t]] = m.head_stored / lim
             if xe:
                 row[xe[t]] = m.emb_bytes / lim
             if xd and m.drafter is not None:

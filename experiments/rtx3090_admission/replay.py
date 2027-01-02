@@ -16,6 +16,7 @@ from kv_account import BLOCK, account
 from lamport import serve
 
 HERE = Path(__file__).resolve().parent
+MACHINE_INPUT = HERE / "recorded-machine.txt"
 PRIMARY = (320301, 320302, 320303, 320304)
 CONFIRM = (320401, 320402)
 ROLES = ("baseline", "plan")
@@ -37,11 +38,11 @@ def rows(name: str) -> list[dict[str, str]]:
 
 
 def verify_inputs(length: int) -> dict[str, Any]:
-    """Check that the two saved plans use the shipped machine and model inputs."""
+    """Check both plans against the inputs used to generate them."""
     root = HERE.parents[1]
 
-    def digest(path: str) -> str:
-        return hashlib.sha256((root / path).read_bytes()).hexdigest()
+    machine_digest = hashlib.sha256(MACHINE_INPUT.read_bytes()).hexdigest()
+    config_digest = hashlib.sha256((root / "models/qwen3-4b/config.json").read_bytes()).hexdigest()
 
     launches = []
     for stem, ctx in (("pilot", 1024), ("plan", length)):
@@ -54,13 +55,11 @@ def verify_inputs(length: int) -> dict[str, Any]:
         )
         require(prov["calibration"] == "uncalibrated", "unsupported calibration claim")
         require(
-            prov["model"] == "qwen3-4b"
-            and prov["config_sha256"] == digest("models/qwen3-4b/config.json"),
+            prov["model"] == "qwen3-4b" and prov["config_sha256"] == config_digest,
             "model differs",
         )
         require(
-            prov["machine"] == "rtx3090-bf16-1"
-            and prov["machine_sha256"] == digest("machines/rtx3090-bf16-1.yaml"),
+            prov["machine"] == "rtx3090-bf16-1" and prov["machine_sha256"] == machine_digest,
             "machine differs",
         )
         launches.append(launch)

@@ -42,7 +42,7 @@ durations. Mixed observations invalidate that endpoint. `paired_ranges_s`
 also shows the range of differences using every shared supported endpoint
 after 16 up to 80. A null mean marks missing evidence.
 
-[checks.py](checks.py) runs seven tests on in-memory copies and temporary
+[checks.py](checks.py) runs eight tests on in-memory copies and temporary
 files. It also checks the monitor with a simulated child process. Examples include exchanging the roles, removing a request,
 dropping a device interval, corrupting a counter and losing the equal-budget
 control. Other tests cover mismatched clocks, interrupted logs, pressure
@@ -55,11 +55,17 @@ limit, driver 595.91.07, Linux x86-64 and an Ubuntu 24.04.5 user space.
 Python 3.13.18, vLLM 0.34.0, PyTorch 2.14.0+cu130, CUDA runtime 13.0.96,
 Transformers 5.19.0, Triton 3.8.0, NumPy 2.4.3 and Lamport 0.5.0 were
 installed. The attention backend reported `FLASH_ATTN`. These are observed
-versions and settings. The [shipped machine](../../machines/rtx3090-bf16-1.yaml)
-describes a different card of the same model. I used it unchanged to
-generate the launch. Its rates come from an earlier experiment on another
-host. The submitted [machine file](../../machines/rtx3090-bf16-1.yaml)
-is already in the repository. Its SHA-256 digest is checked by the replay.
+versions and settings. The machine file used for planning describes another
+card of the same model. Its rates came from an earlier experiment on that card.
+
+The replay hashes the [recorded input](recorded-machine.txt), a byte-for-byte
+copy of [the file used to generate both launches](https://github.com/inferphysics/lamport/blob/e6535a18967ae875fec657625ce18e4135c2bd97/machines/rtx3090-bf16-1.yaml).
+[PR #515](https://github.com/inferphysics/lamport/pull/515) corrected the
+source label for the default compute efficiencies. That edit changed the
+file digest. Those efficiencies are **UNVERIFIED** assumptions. The archived
+copy serves only to check provenance. The scorer uses the recorded requests
+and timings. Use the [current machine file](../../machines/rtx3090-bf16-1.yaml)
+for new plans.
 
 On the captured one-card input, `lamport detect --from` stopped with
 `no datasheet entry for 'NVIDIA GeForce RTX 3090'`. The public calibration

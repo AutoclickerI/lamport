@@ -29,6 +29,17 @@ class EvidenceTests(unittest.TestCase):
     launch: dict[str, Any]
     runs: dict[int, dict[str, Any]]
 
+    def test_changed_machine_input_fails_replay(self) -> None:
+        length, _ = replay.pilot()
+        with TemporaryDirectory() as folder:
+            altered = Path(folder) / "machine.txt"
+            altered.write_bytes(replay.MACHINE_INPUT.read_bytes() + b"\n")
+            with (
+                patch.object(replay, "MACHINE_INPUT", altered),
+                self.assertRaisesRegex(ValueError, "machine differs"),
+            ):
+                replay.verify_inputs(length)
+
     def test_roles_are_independent_of_order(self) -> None:
         for seed in MATRIX:
             doc = replay.read("ab.json" if seed == 320301 else f"pairs/{seed}.json")
